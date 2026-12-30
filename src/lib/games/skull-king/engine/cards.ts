@@ -103,29 +103,29 @@ export function cardImagePath(card: Card): string {
   switch (d.kind) {
     case "suited": {
       const rank = String(d.rank).padStart(2, "0");
-      return `/games/skull-king/cards/${SUIT_PREFIX[d.suit]}_${rank}.svg`;
+      return `/games/skull-king/cards/${SUIT_PREFIX[d.suit]}_${rank}.webp`;
     }
     case "escape":
-      return "/games/skull-king/cards/escape.svg";
+      return "/games/skull-king/cards/escape.webp";
     case "pirate":
-      return `/games/skull-king/cards/${PIRATE_FILES[d.pirate]}.svg`;
+      return `/games/skull-king/cards/${PIRATE_FILES[d.pirate]}.webp`;
     case "tigress":
-      return "/games/skull-king/cards/tigress.svg";
+      return "/games/skull-king/cards/tigress.webp";
     case "skull_king":
-      return "/games/skull-king/cards/skull_king.svg";
+      return "/games/skull-king/cards/skull_king.webp";
     case "mermaid":
-      return `/games/skull-king/cards/${MERMAID_FILES[d.mermaid]}.svg`;
+      return `/games/skull-king/cards/${MERMAID_FILES[d.mermaid]}.webp`;
     case "kraken":
-      return "/games/skull-king/cards/kraken.svg";
+      return "/games/skull-king/cards/kraken.webp";
     case "loot":
-      return "/games/skull-king/cards/loot.svg";
+      return "/games/skull-king/cards/loot.webp";
     case "whale":
-      return "/games/skull-king/cards/whale.svg";
+      return "/games/skull-king/cards/whale.webp";
   }
 }
 
 export const CARD_BACK_IMAGE =
-  "/games/skull-king/cards/skull_king_card_back.svg";
+  "/games/skull-king/cards/skull_king_card_back.webp";
 
 export function isSuited(card: Card): card is Card & {
   def: { kind: "suited"; suit: StandardSuit; rank: number };

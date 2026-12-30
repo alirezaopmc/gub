@@ -20,7 +20,7 @@ describe("generated card art", () => {
     expect(scriptPaths).toHaveLength(enginePaths.size);
   });
 
-  it("has a generated SVG file on disk for every card", () => {
+  it("has an image file on disk for every card", () => {
     for (const entry of cardArtEntries()) {
       const file = path.join(CARD_ART_DIR, entry.fileName);
       expect(existsSync(file), entry.fileName).toBe(true);
