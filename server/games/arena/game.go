@@ -189,7 +189,7 @@ func (g *ArenaGame) Validate(st game.State, actor game.Actor, cmd game.Command) 
 		return game.ErrGameFinished
 	}
 
-	if actor.Role != game.RolePlayer {
+	if !actor.CanPlay() {
 		return game.ErrUnauthorized
 	}
 

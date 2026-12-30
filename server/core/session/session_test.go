@@ -79,4 +79,49 @@ func TestSessionManager(t *testing.T) {
 	if _, _, err := mgr.AuthenticateToken("invalid-token"); err != session.ErrInvalidToken {
 		t.Errorf("expected ErrInvalidToken, got %v", err)
 	}
+
+	// 9. Privileged or unknown roles cannot join through JoinRoom
+	for _, badRole := range []game.Role{game.RoleHost, game.RoleSystem, game.RoleBot, ""} {
+		if _, _, _, err := mgr.JoinRoom(rs.Code, "Eve", badRole); err != session.ErrInvalidRole {
+			t.Errorf("JoinRoom role=%q: expected ErrInvalidRole, got %v", badRole, err)
+		}
+	}
+}
+
+func TestViewerCapPresenceAndPrune(t *testing.T) {
+	mgr := session.NewManager()
+	rs, host, _, err := mgr.CreateRoom("skull-king", "Alice", 3)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	// Presence is ref-counted across multiple connections/tabs.
+	mgr.SetMemberConnected(rs.ID, host.ID, true)
+	mgr.SetMemberConnected(rs.ID, host.ID, true)
+	mgr.SetMemberConnected(rs.ID, host.ID, false)
+	if !rs.Snapshot().Members[host.ID].Connected {
+		t.Errorf("expected host still connected with 1 active tab")
+	}
+	mgr.SetMemberConnected(rs.ID, host.ID, false)
+	if rs.Snapshot().Members[host.ID].Connected {
+		t.Errorf("expected host disconnected after last tab closed")
+	}
+
+	// Room viewer cap is enforced.
+	for i := 0; i < 20; i++ {
+		if _, _, _, err := mgr.JoinRoom(rs.Code, "Viewer", game.RoleViewer); err != nil {
+			t.Fatalf("viewer %d join failed: %v", i, err)
+		}
+	}
+	if _, _, _, err := mgr.JoinRoom(rs.Code, "Overflow", game.RoleViewer); err != session.ErrTooManyViewers {
+		t.Errorf("expected ErrTooManyViewers, got %v", err)
+	}
+
+	// Active rooms skipped by prune; inactive rooms evicted.
+	if pruned := mgr.PruneInactiveRooms(0, nil); pruned != 0 {
+		t.Errorf("expected 0 pruned for maxIdle=0, got %d", pruned)
+	}
+	if pruned := mgr.PruneInactiveRooms(1, func(id string) bool { return id == rs.ID }); pruned != 0 {
+		t.Errorf("expected skipped room not pruned, got %d", pruned)
+	}
 }

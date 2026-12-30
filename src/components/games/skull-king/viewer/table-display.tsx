@@ -6,71 +6,29 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { joinGameRoom, loadGameSession } from "@/lib/games/common/game-client";
 import { useGameSocket } from "@/lib/games/common/use-game-socket";
-import { createCard } from "@/lib/games/skull-king/engine/cards";
-import type { Card as SkCard } from "@/lib/games/skull-king/engine/types";
-
-function parseCardId(id: string): SkCard {
-  if (id === "tigress") return createCard({ kind: "tigress" });
-  if (id === "skull_king") return createCard({ kind: "skull_king" });
-  if (id === "kraken") return createCard({ kind: "kraken" });
-  if (id === "whale") return createCard({ kind: "whale" });
-  if (id.startsWith("green:"))
-    return createCard({
-      kind: "suited",
-      suit: "green",
-      rank: Number(id.split(":")[1]),
-    });
-  if (id.startsWith("yellow:"))
-    return createCard({
-      kind: "suited",
-      suit: "yellow",
-      rank: Number(id.split(":")[1]),
-    });
-  if (id.startsWith("purple:"))
-    return createCard({
-      kind: "suited",
-      suit: "purple",
-      rank: Number(id.split(":")[1]),
-    });
-  if (id.startsWith("black:"))
-    return createCard({
-      kind: "suited",
-      suit: "black",
-      rank: Number(id.split(":")[1]),
-    });
-  if (id.startsWith("escape:"))
-    return createCard({ kind: "escape", index: Number(id.split(":")[1]) });
-  if (id.startsWith("pirate:"))
-    return createCard({ kind: "pirate", pirate: id.split(":")[1] as "rosie" });
-  if (id.startsWith("mermaid:"))
-    return createCard({
-      kind: "mermaid",
-      mermaid: id.split(":")[1] as "alyra",
-    });
-  if (id.startsWith("loot:"))
-    return createCard({ kind: "loot", index: Number(id.split(":")[1]) });
-  return createCard({ kind: "escape", index: 0 });
-}
+import { parseGoCardId } from "@/lib/games/skull-king/session/go-view-adapter";
 
 type SkullKingViewData = {
   phase: string;
-  roundIndex: number;
-  handSize: number;
-  mySeat: number;
-  handCounts: number[];
-  trickLeaderIndex: number;
-  currentTrick: {
+  roundIndex?: number;
+  handSize?: number;
+  mySeat?: number;
+  playerNames?: string[];
+  handCounts?: number[];
+  trickLeaderIndex?: number;
+  currentTrick?: {
     card: { id: string; def: any };
     playerIndex: number;
     playOrder: number;
     tigressMode?: string;
   }[];
-  completedTricks: any[];
+  completedTricks?: any[];
   bids?: (number | null)[];
-  tricksWon: number[];
-  cumulativeScores: number[];
+  bidsPlaced?: boolean[];
+  tricksWon?: number[];
+  cumulativeScores?: number[];
   roundScores?: number[];
-  roundHistory: {
+  roundHistory?: {
     roundIndex: number;
     handSize: number;
     scores: { main: number; bonus: number; total: number }[];
@@ -136,10 +94,17 @@ export function TableDisplayViewer({ code }: { code: string }) {
     };
   }, []);
 
-  const { status, view, error } = useGameSocket<SkullKingViewData>({
+  const { status, view, room, error } = useGameSocket<SkullKingViewData>({
     token,
     roomCode: code,
   });
+
+  const seatName = (seat: number): string => {
+    const roomPlayer = room?.players.find((p) => p.seat === seat);
+    if (roomPlayer?.name) return roomPlayer.name;
+    if (view?.playerNames?.[seat]) return view.playerNames[seat]!;
+    return `Player ${seat + 1}`;
+  };
 
   if (error && !view) {
     return (
@@ -160,6 +125,10 @@ export function TableDisplayViewer({ code }: { code: string }) {
   }
 
   const v = view;
+  const handCounts = v?.handCounts ?? [];
+  const cumulativeScores = v?.cumulativeScores ?? [];
+  const completedTricks = v?.completedTricks ?? [];
+  const isLobby = !v || v.phase === "lobby";
 
   return (
     <div className="flex min-h-screen flex-col bg-slate-950 p-6 text-slate-100 sm:p-10">
@@ -225,13 +194,13 @@ export function TableDisplayViewer({ code }: { code: string }) {
                   : v?.phase || "Waiting..."}
               </h2>
             </div>
-            {v && (
+            {v && !isLobby && (
               <div className="text-right">
                 <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
                   Round
                 </span>
                 <p className="text-2xl font-bold font-mono text-amber-400">
-                  {v.roundIndex + 1} ({v.handSize} cards)
+                  {(v.roundIndex ?? 0) + 1} ({v.handSize ?? 0} cards)
                 </p>
               </div>
             )}
@@ -239,30 +208,52 @@ export function TableDisplayViewer({ code }: { code: string }) {
 
           {/* Current Trick Arena */}
           <div className="flex flex-1 flex-col items-center justify-center py-10">
-            {v?.phase === "bidding" ? (
+            {isLobby ? (
+              <div className="text-center py-12">
+                <p className="text-xl font-medium text-slate-300">
+                  Waiting for host to start the voyage...
+                </p>
+                {room && room.players.length > 0 && (
+                  <div className="mt-6 flex flex-wrap justify-center gap-3">
+                    {room.players.map((p) => (
+                      <div
+                        key={p.id}
+                        className="rounded-lg border border-slate-700 bg-slate-800/80 px-4 py-2 text-sm font-medium text-slate-200"
+                      >
+                        {p.name}
+                        {p.isHost ? " (Host)" : ""}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : v.phase === "bidding" ? (
               <div className="text-center py-12">
                 <p className="text-xl font-medium text-slate-300">
                   Players are placing their bids...
                 </p>
                 <div className="mt-6 flex justify-center gap-3">
-                  {v.handCounts.map((_count, i) => (
-                    <div
-                      key={`bidding-player-${i}`}
-                      className="flex flex-col items-center rounded-lg border border-slate-700 bg-slate-800/80 px-4 py-3"
-                    >
-                      <span className="text-xs text-slate-400">
-                        Player {i + 1}
-                      </span>
-                      <span className="mt-1 font-mono text-lg font-bold">
-                        {v.bids?.[i] !== null && v.bids?.[i] !== undefined
-                          ? "Bid Placed"
-                          : "Thinking..."}
-                      </span>
-                    </div>
-                  ))}
+                  {handCounts.map((_count, i) => {
+                    const placed =
+                      v.bidsPlaced?.[i] ??
+                      (v.bids?.[i] !== null && v.bids?.[i] !== undefined);
+                    return (
+                      <div
+                        key={`bidding-player-${i}`}
+                        className="flex flex-col items-center rounded-lg border border-slate-700 bg-slate-800/80 px-4 py-3"
+                      >
+                        <span className="text-xs text-slate-400">
+                          {seatName(i)}
+                        </span>
+                        <span className="mt-1 font-mono text-lg font-bold">
+                          {placed ? "Bid Placed" : "Thinking..."}
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
-            ) : v?.currentTrick && v.currentTrick.length > 0 ? (
+            ) : v.currentTrick && v.currentTrick.length > 0 ? (
               <div className="w-full">
                 <h3 className="text-center text-sm font-semibold uppercase tracking-wider text-slate-400 mb-6">
                   Current Trick
@@ -274,11 +265,11 @@ export function TableDisplayViewer({ code }: { code: string }) {
                       className="flex flex-col items-center gap-2"
                     >
                       <span className="text-sm font-bold text-slate-300">
-                        Player {p.playerIndex + 1}
+                        {seatName(p.playerIndex)}
                       </span>
                       <div className="relative overflow-hidden rounded-xl shadow-2xl transition-transform hover:scale-105">
                         <CardImage
-                          card={parseCardId(p.card.id)}
+                          card={parseGoCardId(p.card.id)}
                           width={140}
                           height={196}
                           className="h-48 w-auto rounded-xl object-contain sm:h-56"
@@ -296,28 +287,26 @@ export function TableDisplayViewer({ code }: { code: string }) {
             ) : (
               <div className="text-center text-slate-500 py-12">
                 <p className="text-xl">Waiting for lead card...</p>
-                {v && (
-                  <p className="mt-2 text-sm text-slate-400">
-                    Leader: Player {v.trickLeaderIndex + 1}
-                  </p>
-                )}
+                <p className="mt-2 text-sm text-slate-400">
+                  Leader: {seatName(v.trickLeaderIndex ?? 0)}
+                </p>
               </div>
             )}
           </div>
 
           {/* Cards remaining in hands */}
-          {v && (
+          {!isLobby && (
             <div className="mt-auto border-t border-slate-800 pt-4">
               <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
                 Cards Remaining in Hands
               </span>
               <div className="mt-2 flex flex-wrap gap-4">
-                {v.handCounts.map((count, i) => (
+                {handCounts.map((count, i) => (
                   <div
                     key={`hand-count-${i}`}
                     className="flex items-center gap-2 rounded-md bg-slate-800 px-3 py-1.5 text-sm"
                   >
-                    <span className="text-slate-400">Player {i + 1}:</span>
+                    <span className="text-slate-400">{seatName(i)}:</span>
                     <span className="font-bold text-amber-300">
                       {count} cards
                     </span>
@@ -345,23 +334,23 @@ export function TableDisplayViewer({ code }: { code: string }) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
-                {v?.cumulativeScores.map((score, i) => (
+                {cumulativeScores.map((score, i) => (
                   <tr key={`standings-${i}`} className="hover:bg-slate-800/30">
                     <td className="py-4 font-bold text-slate-200">
-                      Player {i + 1}
-                      {v.trickLeaderIndex === i && (
+                      {seatName(i)}
+                      {v?.trickLeaderIndex === i && (
                         <span className="ml-2 text-xs font-normal text-amber-400">
                           ★ Lead
                         </span>
                       )}
                     </td>
                     <td className="py-4 text-center font-mono font-bold text-slate-300">
-                      {v.bids?.[i] !== null && v.bids?.[i] !== undefined
+                      {v?.bids?.[i] !== null && v?.bids?.[i] !== undefined
                         ? v.bids[i]
                         : "-"}
                     </td>
                     <td className="py-4 text-center font-mono font-bold text-slate-300">
-                      {v.tricksWon?.[i] ?? 0}
+                      {v?.tricksWon?.[i] ?? 0}
                     </td>
                     <td className="py-4 text-right font-mono text-xl font-black text-amber-400">
                       {score}
@@ -372,14 +361,14 @@ export function TableDisplayViewer({ code }: { code: string }) {
             </table>
 
             {/* Completed Tricks in Round */}
-            {v && v.completedTricks.length > 0 && (
+            {!isLobby && completedTricks.length > 0 && (
               <div className="mt-8 border-t border-slate-800 pt-6">
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Completed Tricks This Round ({v.completedTricks.length}/
-                  {v.handSize})
+                  Completed Tricks This Round ({completedTricks.length}/
+                  {v.handSize ?? 0})
                 </h3>
                 <div className="mt-3 flex flex-wrap gap-2">
-                  {v.completedTricks.map((t, idx) => (
+                  {completedTricks.map((t, idx) => (
                     <Badge
                       key={`completed-trick-${idx}`}
                       variant="outline"

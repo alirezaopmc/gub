@@ -70,6 +70,7 @@ type viewQuery struct {
 
 type viewReply struct {
 	view any
+	seq  int64
 	err  error
 }
 
@@ -261,6 +262,13 @@ func (r *Room) replyOrClosed(reply chan error) error {
 // View returns the game view for the audience, or a LobbyView while the room
 // has not been started.
 func (r *Room) View(ctx context.Context, audience game.Audience) (any, error) {
+	v, _, err := r.ViewWithSeq(ctx, audience)
+	return v, err
+}
+
+// ViewWithSeq returns the game view and current log sequence number for the
+// audience, or a LobbyView while the room has not been started.
+func (r *Room) ViewWithSeq(ctx context.Context, audience game.Audience) (any, int64, error) {
 	reply := make(chan viewReply, 1)
 	query := viewQuery{
 		audience: audience,
@@ -269,19 +277,19 @@ func (r *Room) View(ctx context.Context, audience game.Audience) (any, error) {
 
 	select {
 	case <-r.ctx.Done():
-		return nil, ErrRoomClosed
+		return nil, 0, ErrRoomClosed
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, 0, ctx.Err()
 	case r.viewInbox <- query:
 	}
 
 	select {
 	case <-r.ctx.Done():
-		return nil, ErrRoomClosed
+		return nil, 0, ErrRoomClosed
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, 0, ctx.Err()
 	case res := <-reply:
-		return res.view, res.err
+		return res.view, res.seq, res.err
 	}
 }
 
@@ -346,11 +354,11 @@ func (r *Room) loop() {
 				continue
 			}
 			if r.state == nil {
-				q.reply <- viewReply{view: LobbyView{Phase: "lobby"}}
+				q.reply <- viewReply{view: LobbyView{Phase: "lobby"}, seq: r.seq}
 				continue
 			}
 			v, err := r.g.View(r.state, q.audience)
-			q.reply <- viewReply{view: v, err: err}
+			q.reply <- viewReply{view: v, seq: r.seq, err: err}
 
 		case t := <-r.tickInbox:
 			r.handleTick(t.dt)
@@ -538,6 +546,12 @@ func (r *Room) storedEvent(ev game.Event, actor game.Actor, seq int64) event.Sto
 		Payload:   payload,
 		Timestamp: time.Now(),
 	}
+}
+
+// Notify fans out a non-persisted event (for example a lobby roster update)
+// to current subscribers without advancing the log sequence number.
+func (r *Room) Notify(ev game.Event) {
+	r.fanOut(r.storedEvent(ev, ev.Actor, 0))
 }
 
 // fanOut sends to every subscriber without blocking. A subscriber whose buffer

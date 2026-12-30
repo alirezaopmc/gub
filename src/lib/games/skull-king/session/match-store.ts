@@ -138,6 +138,8 @@ export type PublicRoundView = {
   hand: NonNullable<MatchState["currentRound"]>["hands"][number];
   handCounts: number[];
   bids: Array<{ bid: number | null }>;
+  /** Tracks which seats locked in a bid during bidding without exposing hidden values. */
+  bidsPlaced?: boolean[];
   tricksWon: number[];
   dealerIndex: number;
   leaderIndex: number;

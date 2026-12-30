@@ -17,11 +17,16 @@ import {
   createGameRoom,
   joinGameRoom,
   loadGameSession,
+  startGameRoom,
 } from "@/lib/games/common/game-client";
 import { useGameSocket } from "@/lib/games/common/use-game-socket";
 import { createCard } from "@/lib/games/skull-king/engine/cards";
 import type { Card as SkCard } from "@/lib/games/skull-king/engine/types";
 import { playCardSound } from "@/lib/games/skull-king/play/sounds";
+import {
+  adaptGoViewToPublicMatchView,
+  type GoRoomView,
+} from "@/lib/games/skull-king/session/go-view-adapter";
 import type { PublicMatchView } from "@/lib/games/skull-king/session/match-store";
 
 const SESSION_KEY = "skull-king:play-session";
@@ -417,16 +422,24 @@ export function MatchTableClient({ code }: { code: string }) {
   }, [code]);
 
   // Real-time WebSocket connection to Go backend
-  const socket = useGameSocket<PublicMatchView>({
+  const socket = useGameSocket<GoRoomView>({
     token,
     roomCode: code,
   });
 
   React.useEffect(() => {
     if (socket.view) {
-      setView(socket.view);
+      setView(
+        adaptGoViewToPublicMatchView(
+          socket.view,
+          code,
+          socket.room,
+          socket.member,
+          socket.lastSeq,
+        ),
+      );
     }
-  }, [socket.view]);
+  }, [socket.view, socket.room, socket.member, socket.lastSeq, code]);
 
   // Fallback HTTP polling for legacy sessions
   const fetchView = React.useCallback(async () => {
@@ -454,13 +467,32 @@ export function MatchTableClient({ code }: { code: string }) {
   const dispatch = async (action: Record<string, unknown>) => {
     setActionError(null);
 
-    // Try WebSocket first
+    // Go backend handles room start over authenticated HTTP POST.
+    if (token && action.type === "start_match") {
+      try {
+        await startGameRoom(token);
+      } catch (e) {
+        setActionError(
+          e instanceof Error ? e.message : "Failed to start match.",
+        );
+      }
+      return;
+    }
+
+    // Try WebSocket first; map legacy action name advance_round -> confirm_round.
     if (socket.status === "connected") {
-      const ok = socket.dispatch(action.type as string, action);
+      const cmdType =
+        action.type === "advance_round"
+          ? "confirm_round"
+          : (action.type as string);
+      const ok = socket.dispatch(cmdType, action);
       if (ok) return;
     }
 
-    if (!playerId) return;
+    if (!playerId) {
+      setActionError(socket.error ?? "Not connected to match server.");
+      return;
+    }
     const res = await fetch(`/api/games/skull-king/matches/${code}/actions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -475,14 +507,29 @@ export function MatchTableClient({ code }: { code: string }) {
     return <p className="text-destructive">{error}</p>;
   }
   if (!view && !socket.view) {
-    return <p className="text-muted-foreground">Loading match…</p>;
+    return (
+      <p
+        className={socket.error ? "text-destructive" : "text-muted-foreground"}
+      >
+        {socket.error ?? "Loading match…"}
+      </p>
+    );
   }
 
   return (
     <MatchTableInner
-      view={view || (socket.view as PublicMatchView)}
+      view={
+        view ??
+        adaptGoViewToPublicMatchView(
+          socket.view as GoRoomView,
+          code,
+          socket.room,
+          socket.member,
+          socket.lastSeq,
+        )
+      }
       dispatch={dispatch}
-      actionError={actionError}
+      actionError={actionError ?? socket.error}
     />
   );
 }
@@ -528,9 +575,18 @@ function MatchTableInner({
 
   const round = view.round;
   const myBid = round ? (round.bids[view.viewerSeat]?.bid ?? null) : null;
-  const bidTarget = round?.bids.length ?? view.players.length;
-  const bidsIn = round ? round.bids.filter((b) => b.bid !== null).length : 0;
-  const allBidsIn = round?.bids.every((b) => b.bid !== null) ?? false;
+  const bidTarget =
+    round?.bidsPlaced?.length ?? round?.bids.length ?? view.players.length;
+  const bidsIn = round
+    ? round.bidsPlaced
+      ? round.bidsPlaced.filter(Boolean).length
+      : round.bids.filter((b) => b.bid !== null).length
+    : 0;
+  const allBidsIn = round
+    ? round.bidsPlaced
+      ? round.bidsPlaced.every(Boolean)
+      : round.bids.every((b) => b.bid !== null)
+    : false;
   const showHand =
     round != null &&
     (round.phase === "bidding" ||
@@ -621,7 +677,7 @@ function MatchTableInner({
       {view.phase === "lobby" ? (
         <div className="flex flex-col gap-3">
           <p className="text-sm">
-            Players ({view.players.length}) — starts when at least 3 joined
+            Players ({view.players.length}) — starts when at least 2 joined
           </p>
           <ul className="text-sm">
             {view.players.map((p) => (
@@ -633,7 +689,7 @@ function MatchTableInner({
           {view.viewerIsHost ? (
             <Button
               variant="branded"
-              disabled={view.players.length < 3}
+              disabled={view.players.length < 2}
               onClick={() =>
                 void dispatch({ type: "start_match", seed: Date.now() })
               }

@@ -9,8 +9,29 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/manovaspace/gub/server/core/hub"
 	"github.com/manovaspace/gub/server/core/session"
 )
+
+func TestResolveOrigins(t *testing.T) {
+	if _, err := resolveOrigins("CORS_ALLOWED_ORIGINS", "", true); err == nil {
+		t.Errorf("expected error for empty origins in prod")
+	}
+	if _, err := resolveOrigins("CORS_ALLOWED_ORIGINS", "*", true); err == nil {
+		t.Errorf("expected error for wildcard origin in prod")
+	}
+	if _, err := resolveOrigins("CORS_ALLOWED_ORIGINS", "https://a.test, *", true); err == nil {
+		t.Errorf("expected error for mixed wildcard origin in prod")
+	}
+	got, err := resolveOrigins("CORS_ALLOWED_ORIGINS", "https://gub.manova.space", true)
+	if err != nil || !reflect.DeepEqual(got, []string{"https://gub.manova.space"}) {
+		t.Errorf("resolveOrigins prod valid = (%v, %v)", got, err)
+	}
+	devGot, err := resolveOrigins("CORS_ALLOWED_ORIGINS", "", false)
+	if err != nil || !reflect.DeepEqual(devGot, []string{"*"}) {
+		t.Errorf("resolveOrigins dev empty = (%v, %v)", devGot, err)
+	}
+}
 
 func TestParseCORSOrigins(t *testing.T) {
 	tests := []struct {
@@ -124,10 +145,13 @@ func TestSessionErrorStatus(t *testing.T) {
 		want int
 	}{
 		{session.ErrInvalidName, http.StatusBadRequest},
+		{session.ErrInvalidRole, http.StatusBadRequest},
 		{session.ErrInvalidMaxPlayers, http.StatusBadRequest},
+		{hub.ErrInvalidPlayerCount, http.StatusBadRequest},
 		{fmt.Errorf("wrapped: %w", session.ErrInvalidName), http.StatusBadRequest},
 		{session.ErrRoomNotFound, http.StatusNotFound},
 		{session.ErrRoomFull, http.StatusConflict},
+		{session.ErrTooManyViewers, http.StatusConflict},
 		{session.ErrRoomStarted, http.StatusConflict},
 		{session.ErrTooManyRooms, http.StatusServiceUnavailable},
 		{session.ErrCodeExhausted, http.StatusServiceUnavailable},
