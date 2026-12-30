@@ -21,13 +21,11 @@ Thank you for helping improve the game hub.
 
 ## Card art
 
-Skull King card images are **original SVG artwork** drawn by code, not photographs or third-party art.
+Skull King card images are cropped WebP assets stored in `public/games/skull-king/cards/`.
 
-- **Where:** `public/games/skull-king/cards/*.svg`. File names come from `cardImagePath` and `CARD_BACK_IMAGE` in `src/lib/games/skull-king/engine/cards.ts`.
-- **Source:** `scripts/generate-card-art.ts` draws every card from basic shapes. Colours come from `src/lib/games/skull-king/engine/card-palette.ts`.
-- **Regenerate:** `bun run generate:card-art`. The output is deterministic, so re-running it on an unchanged script leaves the files unchanged. Commit the regenerated SVGs with the script change.
-- **Do not add third-party card art** (publisher, Board Game Arena or other copied artwork). Change the generator instead.
-- **Tests:** `src/lib/games/skull-king/engine/card-art.test.ts` checks that every card path has a generated file.
+- **Where:** `public/games/skull-king/cards/*.webp`. File names come from `cardImagePath` and `CARD_BACK_IMAGE` in `src/lib/games/skull-king/engine/cards.ts`.
+- **Fallback:** `src/components/games/skull-king/shared/card-image.tsx` renders a colour-coded text tile from `src/lib/games/skull-king/engine/card-palette.ts` if an image fails to load.
+- **Tests:** `src/lib/games/skull-king/engine/card-art.test.ts` checks that every card path has a file on disk.
 
 ## Pull requests
 

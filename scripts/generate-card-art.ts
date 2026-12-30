@@ -1,10 +1,8 @@
 /**
- * Generates the original Skull King card art as SVG.
+ * Generates fallback Skull King card art as SVG.
  *
  * Output: public/games/skull-king/cards/*.svg (deterministic; safe to re-run).
  * Run: bun run generate:card-art
- *
- * All artwork is drawn here from basic shapes. Do not add third-party card art.
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -281,7 +279,8 @@ export function writeCardArt(outDir: string = CARD_ART_DIR): number {
   mkdirSync(outDir, { recursive: true });
   const entries = cardArtEntries();
   for (const entry of entries) {
-    writeFileSync(path.join(outDir, entry.fileName), entry.svg, "utf8");
+    const svgName = entry.fileName.replace(/\.[^.]+$/, ".svg");
+    writeFileSync(path.join(outDir, svgName), entry.svg, "utf8");
   }
   return entries.length;
 }
