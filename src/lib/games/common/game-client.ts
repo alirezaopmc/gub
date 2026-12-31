@@ -13,6 +13,9 @@ export function getHttpBaseUrl(): string {
   if (process.env.NEXT_PUBLIC_GAME_HTTP_URL) {
     return process.env.NEXT_PUBLIC_GAME_HTTP_URL;
   }
+  if (process.env.NODE_ENV === "production") {
+    return window.location.origin;
+  }
   const host = window.location.hostname;
   return `${window.location.protocol}//${host}:8080`;
 }
@@ -118,4 +121,19 @@ export async function joinGameRoom(
     member: data.member,
   });
   return data;
+}
+
+export async function startGameRoom(token: string): Promise<void> {
+  const url = `${getHttpBaseUrl()}/api/rooms/start`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(err || `Failed to start room: ${res.status}`);
+  }
 }

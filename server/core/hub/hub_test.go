@@ -208,8 +208,7 @@ func TestHubStartRoomPlayerCount(t *testing.T) {
 	}{
 		{"too few for range 2..2", &rangeGame{id: "pair", min: 2, max: 2}, 2, 0, true},
 		{"exactly min", &rangeGame{id: "pair", min: 2, max: 2}, 2, 1, false},
-		{"too many for max 2", &rangeGame{id: "duo", min: 1, max: 2}, 4, 2, true},
-		{"within range", &rangeGame{id: "duo", min: 1, max: 2}, 4, 1, false},
+		{"within range", &rangeGame{id: "duo", min: 1, max: 2}, 2, 1, false},
 	}
 
 	for _, tt := range tests {
@@ -348,4 +347,140 @@ func TestHubRehydrateFromLog(t *testing.T) {
 	if clicks := v.(*clickerState).Clicks; clicks != 3 {
 		t.Errorf("expected 3 clicks after rehydrate, got %d", clicks)
 	}
+}
+
+func TestHubCreateRoomValidatesPlayerCount(t *testing.T) {
+	reg := registry.New()
+	_ = reg.Register(&clickerGame{}) // MinPlayers: 1, MaxPlayers: 2
+	h := hub.New(hub.Config{NodeID: "node-test", Registry: reg})
+
+	if _, err := h.CreateRoom(context.Background(), hub.CreateRoomRequest{
+		GameID:     "clicker",
+		HostName:   "Alice",
+		MaxPlayers: 5,
+	}); !errors.Is(err, hub.ErrInvalidPlayerCount) {
+		t.Fatalf("expected ErrInvalidPlayerCount, got %v", err)
+	}
+}
+
+func TestHubJoinRoomRejectsPrivilegedRole(t *testing.T) {
+	reg := registry.New()
+	_ = reg.Register(&clickerGame{})
+	h := hub.New(hub.Config{NodeID: "node-test", Registry: reg})
+
+	resp, err := h.CreateRoom(context.Background(), hub.CreateRoomRequest{
+		GameID:     "clicker",
+		HostName:   "Alice",
+		MaxPlayers: 2,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	for _, role := range []game.Role{game.RoleHost, game.RoleSystem, game.RoleBot} {
+		if _, err := h.JoinRoom(context.Background(), hub.JoinRoomRequest{
+			RoomCode: resp.Room.Code,
+			Name:     "Mallory",
+			Role:     role,
+		}); !errors.Is(err, session.ErrInvalidRole) {
+			t.Errorf("role %q: expected ErrInvalidRole, got %v", role, err)
+		}
+	}
+}
+
+func TestHubWebSocketJoinAuthSeqAndViewerBlocked(t *testing.T) {
+	reg := registry.New()
+	_ = reg.Register(&clickerGame{})
+	h := hub.New(hub.Config{
+		NodeID:            "node-test",
+		Registry:          reg,
+		DisableQueryToken: true,
+	})
+	ctx := context.Background()
+	resp, err := h.CreateRoom(ctx, hub.CreateRoomRequest{GameID: "clicker", HostName: "Alice", MaxPlayers: 2})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	viewerResp, err := h.JoinRoom(ctx, hub.JoinRoomRequest{RoomCode: resp.Room.Code, Name: "TV", Role: game.RoleViewer})
+	if err != nil {
+		t.Fatalf("join viewer: %v", err)
+	}
+	if err := h.StartRoom(ctx, resp.Token); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(h.HandleWebSocket))
+	defer server.Close()
+	baseURL := "ws" + strings.TrimPrefix(server.URL, "http")
+
+	// Query token must be rejected when DisableQueryToken is true.
+	dialCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	qws, _, err := websocket.Dial(dialCtx, baseURL+"?token="+resp.Token, nil)
+	if err != nil {
+		t.Fatalf("dial query token: %v", err)
+	}
+	defer qws.Close(websocket.StatusNormalClosure, "")
+	var qmsg transport.ServerMessage
+	if err := readWSJSON(dialCtx, qws, &qmsg); err != nil {
+		t.Fatalf("receive query error: %v", err)
+	}
+	if qmsg.Type != transport.MsgError || qmsg.ErrorCode != "INVALID_MESSAGE" {
+		t.Errorf("expected INVALID_MESSAGE for disabled query token, got %+v", qmsg)
+	}
+
+	// First-frame join auth succeeds with real seq and room summary; viewer commands are rejected.
+	ws, _, err := websocket.Dial(dialCtx, baseURL, nil)
+	if err != nil {
+		t.Fatalf("dial viewer: %v", err)
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+
+	if err := writeWSJSON(dialCtx, ws, transport.ClientMessage{Type: transport.MsgJoin, Token: viewerResp.Token}); err != nil {
+		t.Fatalf("send join: %v", err)
+	}
+	var welcome transport.ServerMessage
+	if err := readWSJSON(dialCtx, ws, &welcome); err != nil {
+		t.Fatalf("receive welcome: %v", err)
+	}
+	if welcome.Type != transport.MsgWelcome || welcome.Seq != 1 || welcome.Room == nil || welcome.Room.Code != resp.Room.Code {
+		t.Fatalf("unexpected welcome: %+v", welcome)
+	}
+
+	if err := writeWSJSON(dialCtx, ws, transport.ClientMessage{Type: transport.MsgCommand, CmdType: "click"}); err != nil {
+		t.Fatalf("send viewer command: %v", err)
+	}
+	var cmdErr transport.ServerMessage
+	if err := readWSJSON(dialCtx, ws, &cmdErr); err != nil {
+		t.Fatalf("receive command error: %v", err)
+	}
+	if cmdErr.Type != transport.MsgError || cmdErr.ErrorCode != "COMMAND_ERROR" {
+		t.Errorf("expected COMMAND_ERROR for viewer, got %+v", cmdErr)
+	}
+
+	if err := writeWSJSON(dialCtx, ws, transport.ClientMessage{Type: transport.MsgResync, LastSeq: 1}); err != nil {
+		t.Fatalf("send resync: %v", err)
+	}
+	var resyncView transport.ServerMessage
+	if err := readWSJSON(dialCtx, ws, &resyncView); err != nil {
+		t.Fatalf("receive resync view: %v", err)
+	}
+	if resyncView.Type != transport.MsgView || resyncView.Seq != 1 || resyncView.Room == nil {
+		t.Errorf("expected view with seq 1 and room summary on resync, got %+v", resyncView)
+	}
+}
+
+func readWSJSON(ctx context.Context, ws *websocket.Conn, dst any) error {
+	_, data, err := ws.Read(ctx)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, dst)
+}
+
+func writeWSJSON(ctx context.Context, ws *websocket.Conn, src any) error {
+	data, err := json.Marshal(src)
+	if err != nil {
+		return err
+	}
+	return ws.Write(ctx, websocket.MessageText, data)
 }

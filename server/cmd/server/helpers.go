@@ -3,12 +3,38 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/manovaspace/gub/server/core/hub"
 	"github.com/manovaspace/gub/server/core/session"
 )
+
+// isProdEnv reports whether the server is running in production mode.
+func isProdEnv() bool {
+	env := strings.ToLower(strings.TrimSpace(os.Getenv("ENV")))
+	gubEnv := strings.ToLower(strings.TrimSpace(os.Getenv("GUB_ENV")))
+	return env == "production" || gubEnv == "production"
+}
+
+// resolveOrigins returns the configured origin list. In production it refuses
+// to start when unset or wildcard "*".
+func resolveOrigins(envName, raw string, prod bool) ([]string, error) {
+	origins := parseCORSOrigins(raw)
+	if prod {
+		if strings.TrimSpace(raw) == "" {
+			return nil, fmt.Errorf("%s must be set in production", envName)
+		}
+		for _, o := range origins {
+			if o == "*" {
+				return nil, fmt.Errorf("%s must not contain '*' in production", envName)
+			}
+		}
+	}
+	return origins, nil
+}
 
 // corsOriginEnv names the environment variable listing allowed CORS origins.
 const corsOriginEnv = "CORS_ALLOWED_ORIGINS"
@@ -81,11 +107,16 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) (int, error) {
 // sessionErrorStatus maps session and room errors to HTTP status codes.
 func sessionErrorStatus(err error) int {
 	switch {
-	case errors.Is(err, session.ErrInvalidName), errors.Is(err, session.ErrInvalidMaxPlayers):
+	case errors.Is(err, session.ErrInvalidName),
+		errors.Is(err, session.ErrInvalidRole),
+		errors.Is(err, session.ErrInvalidMaxPlayers),
+		errors.Is(err, hub.ErrInvalidPlayerCount):
 		return http.StatusBadRequest
 	case errors.Is(err, session.ErrRoomNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, session.ErrRoomFull), errors.Is(err, session.ErrRoomStarted):
+	case errors.Is(err, session.ErrRoomFull),
+		errors.Is(err, session.ErrTooManyViewers),
+		errors.Is(err, session.ErrRoomStarted):
 		return http.StatusConflict
 	case errors.Is(err, session.ErrTooManyRooms), errors.Is(err, session.ErrCodeExhausted):
 		return http.StatusServiceUnavailable

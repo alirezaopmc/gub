@@ -243,6 +243,21 @@ func TestConnectFourColumnFull(t *testing.T) {
 	}
 }
 
+func TestConnectFourHostCanPlay(t *testing.T) {
+	g, _ := registry.Get("connectfour")
+	st, _ := g.Setup(nil, 42, []int{0, 1})
+
+	host := game.Actor{ID: "h", Seat: 0, Role: game.RoleHost}
+	payload, _ := json.Marshal(connectfour.DropDiscPayload{Column: 3})
+	if err := g.Validate(st, host, game.Command{Type: "drop_disc", Payload: payload}); err != nil {
+		t.Fatalf("expected host allowed to play, got %v", err)
+	}
+	viewer := game.Actor{ID: "v", Seat: -1, Role: game.RoleViewer}
+	if err := g.Validate(st, viewer, game.Command{Type: "drop_disc", Payload: payload}); err != game.ErrUnauthorized {
+		t.Fatalf("expected viewer rejected, got %v", err)
+	}
+}
+
 func TestConnectFourTimeout(t *testing.T) {
 	g, _ := registry.Get("connectfour")
 	cfg, _ := json.Marshal(connectfour.Config{TimeLimitSeconds: 10})

@@ -23,11 +23,13 @@ import (
 var (
 	ErrRoomNotFound      = errors.New("room not found")
 	ErrRoomFull          = errors.New("room is full of players")
+	ErrTooManyViewers    = errors.New("room viewer limit reached")
 	ErrInvalidToken      = errors.New("invalid or expired session token")
 	ErrSeatOccupied      = errors.New("seat already occupied")
 	ErrInvalidSeatIndex  = errors.New("invalid seat index")
 	ErrRoomStarted       = errors.New("room already started")
 	ErrInvalidName       = errors.New("name must be 1-32 characters without control characters")
+	ErrInvalidRole       = errors.New("role must be player or viewer")
 	ErrInvalidMaxPlayers = errors.New("max players must be between 1 and 16")
 	ErrTooManyRooms      = errors.New("too many active rooms")
 	ErrCodeExhausted     = errors.New("could not allocate a unique room code")
@@ -41,6 +43,8 @@ const (
 	maxCodeAttempts = 100
 	// maxRooms caps the number of rooms tracked at once.
 	maxRooms = 10000
+	// maxViewersPerRoom caps viewer sessions attached to a single room.
+	maxViewersPerRoom = 20
 	// maxNameRunes is the longest accepted player or host name.
 	maxNameRunes = 32
 	// minMaxPlayers and maxMaxPlayers bound a room's seat count.
@@ -119,17 +123,18 @@ type Member struct {
 // after creation (Connected, LastSeen) are also guarded by the owning room's mu.
 // config and seed are set once when the room is created or loaded.
 type RoomSession struct {
-	ID         string             `json:"id"`
-	Code       string             `json:"code"`
-	GameID     string             `json:"gameId"`
-	HostMember string             `json:"hostMemberId"`
-	MaxPlayers int                `json:"maxPlayers"`
-	Started    bool               `json:"started"`
-	Members    map[string]*Member `json:"members"` // memberID -> Member
-	Seats      map[int]string     `json:"seats"`   // seatIndex -> memberID
-	config     json.RawMessage
-	seed       int64
-	mu         sync.RWMutex
+	ID           string             `json:"id"`
+	Code         string             `json:"code"`
+	GameID       string             `json:"gameId"`
+	HostMember   string             `json:"hostMemberId"`
+	MaxPlayers   int                `json:"maxPlayers"`
+	Started      bool               `json:"started"`
+	Members      map[string]*Member `json:"members"` // memberID -> Member
+	Seats        map[int]string     `json:"seats"`   // seatIndex -> memberID
+	config       json.RawMessage
+	seed         int64
+	lastActivity time.Time
+	mu           sync.RWMutex
 }
 
 // Manager holds rooms and tokens for this node. With a Repository, every
@@ -144,6 +149,8 @@ type Manager struct {
 	roomsByID     map[string]*RoomSession
 	roomsByCode   map[string]*RoomSession
 	tokenToMember map[string]*Member // tokenHash -> Member
+	connCounts    map[string]int     // memberID -> active WebSocket count
+	maxViewers    int
 }
 
 // NewManager returns a Manager that keeps all state in memory.
@@ -159,7 +166,19 @@ func NewManagerWithRepo(repo Repository) *Manager {
 		roomsByID:     make(map[string]*RoomSession),
 		roomsByCode:   make(map[string]*RoomSession),
 		tokenToMember: make(map[string]*Member),
+		connCounts:    make(map[string]int),
+		maxViewers:    maxViewersPerRoom,
 	}
+}
+
+// SetMaxViewersPerRoom overrides the per-room viewer cap (default 20).
+func (m *Manager) SetMaxViewersPerRoom(limit int) {
+	if limit <= 0 {
+		limit = maxViewersPerRoom
+	}
+	m.mu.Lock()
+	m.maxViewers = limit
+	m.mu.Unlock()
 }
 
 func repoContext() (context.Context, context.CancelFunc) {
@@ -207,14 +226,15 @@ func (m *Manager) tryCreateRoom(gameID, name string, maxPlayers int, config json
 		LastSeen:  time.Now(),
 	}
 	rs := &RoomSession{
-		ID:         roomID,
-		GameID:     gameID,
-		HostMember: hostMember.ID,
-		MaxPlayers: maxPlayers,
-		Members:    map[string]*Member{hostMember.ID: hostMember},
-		Seats:      map[int]string{0: hostMember.ID},
-		config:     config,
-		seed:       seed,
+		ID:           roomID,
+		GameID:       gameID,
+		HostMember:   hostMember.ID,
+		MaxPlayers:   maxPlayers,
+		Members:      map[string]*Member{hostMember.ID: hostMember},
+		Seats:        map[int]string{0: hostMember.ID},
+		config:       config,
+		seed:         seed,
+		lastActivity: time.Now(),
 	}
 
 	m.mu.RLock()
@@ -325,6 +345,9 @@ func (m *Manager) RemoveRoom(roomID string) error {
 }
 
 func (m *Manager) JoinRoom(code, name string, asRole game.Role) (*RoomSession, *Member, string, error) {
+	if asRole != game.RolePlayer && asRole != game.RoleViewer {
+		return nil, nil, "", ErrInvalidRole
+	}
 	memberName, err := normalizeName(name)
 	if err != nil {
 		return nil, nil, "", err
@@ -337,9 +360,24 @@ func (m *Manager) JoinRoom(code, name string, asRole game.Role) (*RoomSession, *
 
 	token, tokenHash := GenerateSecretToken()
 
+	m.mu.RLock()
+	maxViewers := m.maxViewers
+	m.mu.RUnlock()
+
 	rs.mu.Lock()
 	seat := -1
-	if asRole == game.RolePlayer {
+	if asRole == game.RoleViewer {
+		viewers := 0
+		for _, existing := range rs.Members {
+			if existing.Role == game.RoleViewer {
+				viewers++
+			}
+		}
+		if viewers >= maxViewers {
+			rs.mu.Unlock()
+			return nil, nil, "", ErrTooManyViewers
+		}
+	} else if asRole == game.RolePlayer {
 		if rs.Started {
 			rs.mu.Unlock()
 			return nil, nil, "", ErrRoomStarted
@@ -382,6 +420,7 @@ func (m *Manager) JoinRoom(code, name string, asRole game.Role) (*RoomSession, *
 	if seat != -1 {
 		rs.Seats[seat] = member.ID
 	}
+	rs.lastActivity = time.Now()
 	rs.mu.Unlock()
 
 	m.mu.Lock()
@@ -527,12 +566,189 @@ func (m *Manager) adoptRoom(loaded *RoomSession, config json.RawMessage, seed in
 	}
 	loaded.config = config
 	loaded.seed = seed
+	if loaded.lastActivity.IsZero() {
+		loaded.lastActivity = time.Now()
+	}
 	m.roomsByID[loaded.ID] = loaded
 	m.roomsByCode[loaded.Code] = loaded
 	for _, member := range loaded.Members {
 		m.tokenToMember[member.TokenHash] = member
 	}
 	return loaded
+}
+
+// RefreshRoomByID reloads a room from the Repository into the local cache when
+// one is configured, picking up members or start state written on other nodes.
+func (m *Manager) RefreshRoomByID(roomID string) (*RoomSession, error) {
+	if m.repo == nil {
+		return m.GetRoomByID(roomID)
+	}
+	ctx, cancel := repoContext()
+	defer cancel()
+	loaded, config, seed, err := m.repo.LoadRoomByID(ctx, roomID)
+	if err != nil {
+		return nil, loadError(err)
+	}
+	return m.mergeRoom(loaded, config, seed), nil
+}
+
+// RefreshRoomByCode reloads a room by join code from the Repository when one
+// is configured.
+func (m *Manager) RefreshRoomByCode(code string) (*RoomSession, error) {
+	code = normalizeCode(code)
+	if m.repo == nil {
+		return m.GetRoomByCode(code)
+	}
+	ctx, cancel := repoContext()
+	defer cancel()
+	loaded, config, seed, err := m.repo.LoadRoomByCode(ctx, code)
+	if err != nil {
+		return nil, loadError(err)
+	}
+	return m.mergeRoom(loaded, config, seed), nil
+}
+
+func (m *Manager) mergeRoom(loaded *RoomSession, config json.RawMessage, seed int64) *RoomSession {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	cur, exists := m.roomsByID[loaded.ID]
+	if !exists {
+		loaded.config = config
+		loaded.seed = seed
+		loaded.lastActivity = time.Now()
+		m.roomsByID[loaded.ID] = loaded
+		m.roomsByCode[loaded.Code] = loaded
+		for _, member := range loaded.Members {
+			m.tokenToMember[member.TokenHash] = member
+		}
+		return loaded
+	}
+
+	// Lock order: m.mu then rs.mu.
+	cur.mu.Lock()
+	cur.Started = loaded.Started
+	cur.MaxPlayers = loaded.MaxPlayers
+	cur.HostMember = loaded.HostMember
+	for id, lm := range loaded.Members {
+		if existing, ok := cur.Members[id]; ok {
+			existing.Name = lm.Name
+			existing.Seat = lm.Seat
+			existing.Role = lm.Role
+			if m.connCounts[id] > 0 {
+				existing.Connected = true
+			}
+			m.tokenToMember[existing.TokenHash] = existing
+			continue
+		}
+		cur.Members[id] = lm
+		m.tokenToMember[lm.TokenHash] = lm
+	}
+	cur.Seats = make(map[int]string, len(loaded.Seats))
+	for seat, id := range loaded.Seats {
+		cur.Seats[seat] = id
+	}
+	cur.mu.Unlock()
+	return cur
+}
+
+// SetMemberConnected updates ref-counted WebSocket presence for memberID so
+// closing one tab does not mark a multi-tab member disconnected.
+func (m *Manager) SetMemberConnected(roomID, memberID string, connected bool) {
+	m.mu.Lock()
+	rs, exists := m.roomsByID[roomID]
+	if !exists {
+		m.mu.Unlock()
+		return
+	}
+	if connected {
+		m.connCounts[memberID]++
+	} else if m.connCounts[memberID] > 0 {
+		m.connCounts[memberID]--
+	}
+	isOnline := m.connCounts[memberID] > 0
+	if !isOnline {
+		delete(m.connCounts, memberID)
+	}
+
+	var snapshot *Member
+	now := time.Now()
+	rs.mu.Lock()
+	if member, ok := rs.Members[memberID]; ok {
+		member.Connected = isOnline
+		member.LastSeen = now
+		cp := *member
+		snapshot = &cp
+	}
+	rs.lastActivity = now
+	rs.mu.Unlock()
+	m.mu.Unlock()
+
+	if m.repo != nil && snapshot != nil {
+		ctx, cancel := repoContext()
+		_ = m.repo.SaveMember(ctx, snapshot)
+		cancel()
+	}
+}
+
+// TouchRoom updates lastActivity for roomID so active rooms are not pruned.
+func (m *Manager) TouchRoom(roomID string) {
+	m.mu.RLock()
+	rs, exists := m.roomsByID[roomID]
+	m.mu.RUnlock()
+	if !exists {
+		return
+	}
+	rs.mu.Lock()
+	rs.lastActivity = time.Now()
+	rs.mu.Unlock()
+}
+
+// PruneInactiveRooms evicts rooms from the in-memory cache whose lastActivity
+// is older than maxIdle and for which skip returns false. Postgres rows are
+// preserved so finished or paused rooms remain reloadable.
+func (m *Manager) PruneInactiveRooms(maxIdle time.Duration, skip func(roomID string) bool) int {
+	if maxIdle <= 0 {
+		return 0
+	}
+	cutoff := time.Now().Add(-maxIdle)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	pruned := 0
+	for id, rs := range m.roomsByID {
+		if skip != nil && skip(id) {
+			continue
+		}
+		rs.mu.RLock()
+		idle := !rs.lastActivity.IsZero() && rs.lastActivity.Before(cutoff)
+		code := rs.Code
+		var tokenHashes []string
+		var memberIDs []string
+		if idle {
+			for _, member := range rs.Members {
+				tokenHashes = append(tokenHashes, member.TokenHash)
+				memberIDs = append(memberIDs, member.ID)
+			}
+		}
+		rs.mu.RUnlock()
+		if !idle {
+			continue
+		}
+		for _, h := range tokenHashes {
+			delete(m.tokenToMember, h)
+		}
+		for _, mid := range memberIDs {
+			delete(m.connCounts, mid)
+		}
+		delete(m.roomsByID, id)
+		if cur, ok := m.roomsByCode[code]; ok && cur == rs {
+			delete(m.roomsByCode, code)
+		}
+		pruned++
+	}
+	return pruned
 }
 
 // Snapshot returns a deep copy of the room taken under rs.mu. The copy has

@@ -112,11 +112,24 @@ func (s *SkullKingGame) Setup(rawConfig json.RawMessage, seed int64, playerSeats
 		pCount = 2
 	}
 	cfg := DefaultConfig(pCount)
-	if len(rawConfig) > 0 {
-		_ = json.Unmarshal(rawConfig, &cfg)
+	if len(rawConfig) > 0 && string(rawConfig) != "null" {
+		if err := json.Unmarshal(rawConfig, &cfg); err != nil {
+			return nil, fmt.Errorf("invalid skull king config: %w", err)
+		}
 	}
 	if cfg.PlayerCount != pCount {
 		cfg.PlayerCount = pCount
+	}
+	if cfg.Artifacts.PirateAbilities {
+		return nil, errors.New("pirate abilities are not yet supported on the game server")
+	}
+	if len(cfg.RoundsSchema) == 0 {
+		return nil, errors.New("roundsSchema must not be empty")
+	}
+	for i, size := range cfg.RoundsSchema {
+		if size < 1 || size > 10 {
+			return nil, fmt.Errorf("roundsSchema[%d] must be between 1 and 10, got %d", i, size)
+		}
 	}
 
 	rng := NewMulberry32(seed)
@@ -185,6 +198,9 @@ func (s *SkullKingGame) Validate(state game.State, actor game.Actor, cmd game.Co
 		if st.Phase != "bidding" {
 			return errors.New("not in bidding phase")
 		}
+		if !actor.CanPlay() {
+			return game.ErrUnauthorized
+		}
 		if actor.Seat < 0 || actor.Seat >= st.Config.PlayerCount {
 			return errors.New("invalid player seat")
 		}
@@ -203,6 +219,9 @@ func (s *SkullKingGame) Validate(state game.State, actor game.Actor, cmd game.Co
 	case "play_card":
 		if st.Phase != "playing" {
 			return errors.New("not in playing phase")
+		}
+		if !actor.CanPlay() {
+			return game.ErrUnauthorized
 		}
 		expectedTurn := nextSeat(st)
 		if actor.Seat != expectedTurn {
@@ -231,18 +250,12 @@ func (s *SkullKingGame) Validate(state game.State, actor game.Actor, cmd game.Co
 		}
 		return nil
 
-	case "resolve_ability":
-		if st.Phase != "ability" || st.PendingAbility == nil {
-			return errors.New("no ability pending")
-		}
-		if actor.Seat != st.PendingAbility.WinnerIndex {
-			return errors.New("only ability owner can resolve ability")
-		}
-		return nil
-
 	case "confirm_round":
 		if st.Phase != "scoring" {
 			return errors.New("not in scoring phase")
+		}
+		if actor.Role != game.RoleHost {
+			return game.ErrUnauthorized
 		}
 		return nil
 
@@ -273,9 +286,8 @@ func (s *SkullKingGame) Apply(state game.State, actor game.Actor, cmd game.Comma
 			Type:  "bid_submitted",
 			Actor: actor,
 			Payload: map[string]any{
-				"seat":       actor.Seat,
-				"bid":        payload.Bid,
-				"ammoChoice": st.AmmoChoices[actor.Seat],
+				"seat":   actor.Seat,
+				"hasBid": true,
 			},
 		}}
 
@@ -541,7 +553,11 @@ func (s *SkullKingGame) Tick(_ game.State, _ time.Duration) ([]game.Event, error
 type SkullKingView struct {
 	Phase            string               `json:"phase"`
 	RoundIndex       int                  `json:"roundIndex"`
+	RoundsTotal      int                  `json:"roundsTotal"`
 	HandSize         int                  `json:"handSize"`
+	DealerIndex      int                  `json:"dealerIndex"`
+	ExpectedTurnSeat int                  `json:"expectedTurnSeat"`
+	PlayerNames      []string             `json:"playerNames"`
 	MySeat           int                  `json:"mySeat"`
 	MyHand           []Card               `json:"myHand,omitempty"`
 	HandCounts       []int                `json:"handCounts"`
@@ -549,10 +565,13 @@ type SkullKingView struct {
 	CurrentTrick     []PlayedCard         `json:"currentTrick"`
 	CompletedTricks  []TrickResult        `json:"completedTricks"`
 	Bids             []*int               `json:"bids,omitempty"`
+	BidsPlaced       []bool               `json:"bidsPlaced"`
+	AmmoChoices      []AmmoChoice         `json:"ammoChoices,omitempty"`
 	TricksWon        []int                `json:"tricksWon"`
 	CumulativeScores []int                `json:"cumulativeScores"`
 	RoundScores      []int                `json:"roundScores,omitempty"`
 	RoundHistory     []RoundHistoryRecord `json:"roundHistory"`
+	Winners          []int                `json:"winners,omitempty"`
 }
 
 func (s *SkullKingGame) View(state game.State, audience game.Audience) (any, error) {
@@ -560,8 +579,14 @@ func (s *SkullKingGame) View(state game.State, audience game.Audience) (any, err
 	pCount := st.Config.PlayerCount
 
 	handCounts := make([]int, pCount)
+	playerNames := make([]string, pCount)
 	for i := 0; i < pCount; i++ {
 		handCounts[i] = len(st.Hands[i])
+		if i < len(st.Config.PlayerNames) && st.Config.PlayerNames[i] != "" {
+			playerNames[i] = st.Config.PlayerNames[i]
+		} else {
+			playerNames[i] = fmt.Sprintf("Player %d", i+1)
+		}
 	}
 
 	var myHand []Card
@@ -569,22 +594,56 @@ func (s *SkullKingGame) View(state game.State, audience game.Audience) (any, err
 		myHand = st.Hands[audience.Seat]
 	}
 
-	// Mask bids during simultaneous bidding phase for other seats
+	// Mask bids and ammo choices during simultaneous bidding phase for other seats.
+	// BidsPlaced exposes only whether each seat has locked in a bid.
 	visibleBids := make([]*int, pCount)
+	visibleAmmo := make([]AmmoChoice, pCount)
+	bidsPlaced := make([]bool, pCount)
+	for i := 0; i < pCount; i++ {
+		bidsPlaced[i] = st.Bids[i] != nil
+	}
 	if st.Phase == "bidding" {
 		for i := 0; i < pCount; i++ {
 			if audience.Seat == i && st.Bids[i] != nil {
 				visibleBids[i] = st.Bids[i]
+				if i < len(st.AmmoChoices) {
+					visibleAmmo[i] = st.AmmoChoices[i]
+				}
 			}
 		}
 	} else {
 		visibleBids = st.Bids
+		visibleAmmo = st.AmmoChoices
+	}
+
+	expectedTurn := -1
+	if st.Phase == "playing" {
+		expectedTurn = nextSeat(st)
+	}
+
+	var winners []int
+	if st.Phase == "game_over" && len(st.CumulativeScores) > 0 {
+		maxScore := st.CumulativeScores[0]
+		for _, sc := range st.CumulativeScores[1:] {
+			if sc > maxScore {
+				maxScore = sc
+			}
+		}
+		for i, sc := range st.CumulativeScores {
+			if sc == maxScore {
+				winners = append(winners, i)
+			}
+		}
 	}
 
 	return SkullKingView{
 		Phase:            st.Phase,
 		RoundIndex:       st.RoundIndex,
+		RoundsTotal:      len(st.Config.RoundsSchema),
 		HandSize:         st.HandSize,
+		DealerIndex:      st.DealerIndex,
+		ExpectedTurnSeat: expectedTurn,
+		PlayerNames:      playerNames,
 		MySeat:           audience.Seat,
 		MyHand:           myHand,
 		HandCounts:       handCounts,
@@ -592,10 +651,13 @@ func (s *SkullKingGame) View(state game.State, audience game.Audience) (any, err
 		CurrentTrick:     st.CurrentTrick,
 		CompletedTricks:  st.CompletedTricks,
 		Bids:             visibleBids,
+		BidsPlaced:       bidsPlaced,
+		AmmoChoices:      visibleAmmo,
 		TricksWon:        st.TricksWon,
 		CumulativeScores: st.CumulativeScores,
 		RoundScores:      st.RoundScores,
 		RoundHistory:     st.RoundHistory,
+		Winners:          winners,
 	}, nil
 }
 

@@ -30,6 +30,11 @@ type Actor struct {
 	Role Role   `json:"role"`
 }
 
+// CanPlay reports whether the actor holds a player or host role.
+func (a Actor) CanPlay() bool {
+	return a.Role == RolePlayer || a.Role == RoleHost
+}
+
 type Audience struct {
 	ID   string `json:"id"`
 	Seat int    `json:"seat"`

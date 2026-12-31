@@ -60,7 +60,7 @@ func skNextMove(t *testing.T, st *skullking.MatchState) (game.Actor, game.Comman
 		}
 		return skPlayer(seat), skCmd(t, "play_card", map[string]any{"cardId": legal[0].ID}), true
 	case "scoring":
-		return skPlayer(0), skCmd(t, "confirm_round", map[string]any{}), true
+		return game.Actor{ID: "p", Seat: 0, Role: game.RoleHost}, skCmd(t, "confirm_round", map[string]any{}), true
 	}
 	return game.Actor{}, game.Command{}, false
 }
@@ -273,7 +273,7 @@ func skRoomNextMove(t *testing.T, ctx context.Context, rm *room.Room, players in
 		}
 		return skPlayer(seat), skCmd(t, "play_card", map[string]any{"cardId": legal[0].ID}), true
 	case "scoring":
-		return skPlayer(0), skCmd(t, "confirm_round", map[string]any{}), true
+		return game.Actor{ID: "p", Seat: 0, Role: game.RoleHost}, skCmd(t, "confirm_round", map[string]any{}), true
 	}
 	return game.Actor{}, game.Command{}, false
 }

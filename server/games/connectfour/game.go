@@ -96,7 +96,7 @@ func (g *ConnectFourGame) Validate(st game.State, actor game.Actor, cmd game.Com
 		return game.ErrGameFinished
 	}
 
-	if actor.Role != game.RolePlayer {
+	if !actor.CanPlay() {
 		return game.ErrUnauthorized
 	}
 

@@ -35,17 +35,42 @@ type ClientMessage struct {
 	Payload  json.RawMessage `json:"payload,omitempty"`
 }
 
+type RoomPlayer struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Seat      int       `json:"seat"`
+	Role      game.Role `json:"role"`
+	IsHost    bool      `json:"isHost"`
+	Connected bool      `json:"connected"`
+}
+
+type RoomSummary struct {
+	ID           string       `json:"id"`
+	Code         string       `json:"code"`
+	GameID       string       `json:"gameId"`
+	HostMemberID string       `json:"hostMemberId"`
+	MaxPlayers   int          `json:"maxPlayers"`
+	Started      bool         `json:"started"`
+	Players      []RoomPlayer `json:"players"`
+}
+
 type ServerMessage struct {
 	Type      MsgType             `json:"type"`
 	Error     string              `json:"error,omitempty"`
 	ErrorCode string              `json:"errorCode,omitempty"`
 	Seq       int64               `json:"seq,omitempty"`
 	Member    *session.Member     `json:"member,omitempty"`
+	Room      *RoomSummary        `json:"room,omitempty"`
 	Event     *event.StoredEvent  `json:"event,omitempty"`
 	Events    []event.StoredEvent `json:"events,omitempty"`
 	View      any                 `json:"view,omitempty"`
 	Audience  *game.Audience      `json:"audience,omitempty"`
 	Timestamp time.Time           `json:"timestamp"`
+}
+
+func (m ServerMessage) WithRoom(summary *RoomSummary) ServerMessage {
+	m.Room = summary
+	return m
 }
 
 func ErrorMessage(code, msg string) ServerMessage {

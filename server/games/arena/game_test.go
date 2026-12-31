@@ -227,3 +227,18 @@ func TestArenaTimeLimitWin(t *testing.T) {
 		t.Errorf("expected game_won event")
 	}
 }
+
+func TestArenaHostCanPlay(t *testing.T) {
+	g, _ := registry.Get("arena")
+	st, _ := g.Setup(nil, 42, []int{0, 1})
+
+	host := game.Actor{ID: "h", Seat: 0, Role: game.RoleHost}
+	payload, _ := json.Marshal(arena.SetVelocityPayload{VX: 100, VY: 0})
+	if err := g.Validate(st, host, game.Command{Type: "set_velocity", Payload: payload}); err != nil {
+		t.Fatalf("expected host allowed to play, got %v", err)
+	}
+	viewer := game.Actor{ID: "v", Seat: -1, Role: game.RoleViewer}
+	if err := g.Validate(st, viewer, game.Command{Type: "set_velocity", Payload: payload}); err != game.ErrUnauthorized {
+		t.Fatalf("expected viewer rejected, got %v", err)
+	}
+}

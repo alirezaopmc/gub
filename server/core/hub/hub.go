@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sort"
 	"sync"
 	"time"
 
@@ -27,6 +28,15 @@ const LeaseTTL = 30 * time.Second
 const (
 	// leaseOpTimeout bounds one lease call (acquire, renew or release).
 	leaseOpTimeout = 5 * time.Second
+	// handshakeTimeout bounds waiting for the client's initial join message.
+	handshakeTimeout = 10 * time.Second
+	// writeTimeout bounds each WebSocket send so a stalled socket cannot block fan-out.
+	writeTimeout = 5 * time.Second
+	// maxDrainBatch bounds how many queued events are coalesced into one view push.
+	maxDrainBatch = 16
+	// wsCmdRatePerSec and wsCmdBurst cap inbound commands per WebSocket connection.
+	wsCmdRatePerSec = 20.0
+	wsCmdBurst      = 40.0
 	// defaultSubscriberBuffer is the per-client event buffer. A client whose
 	// buffer fills is closed by the room and resyncs.
 	defaultSubscriberBuffer = 32
@@ -69,16 +79,19 @@ type Config struct {
 	SnapshotInterval int64
 	// SubscriberBuffer is the event buffer per WebSocket client. Zero means 32.
 	SubscriberBuffer int
+	// DisableQueryToken rejects ?token= WebSocket auth so tokens stay out of proxy logs.
+	DisableQueryToken bool
 }
 
 type Hub struct {
-	nodeID           string
-	reg              *registry.Registry
-	sessions         *session.Manager
-	store            event.Store
-	leases           lease.Manager
-	snapshotInterval int64
-	subscriberBuffer int
+	nodeID            string
+	reg               *registry.Registry
+	sessions          *session.Manager
+	store             event.Store
+	leases            lease.Manager
+	snapshotInterval  int64
+	subscriberBuffer  int
+	disableQueryToken bool
 
 	// mu guards rooms and closing. Every room in rooms holds this node's lease.
 	mu      sync.RWMutex
@@ -107,14 +120,15 @@ func New(cfg Config) *Hub {
 	}
 
 	return &Hub{
-		nodeID:           cfg.NodeID,
-		reg:              cfg.Registry,
-		sessions:         cfg.Sessions,
-		store:            cfg.Store,
-		leases:           cfg.Leases,
-		snapshotInterval: cfg.SnapshotInterval,
-		subscriberBuffer: cfg.SubscriberBuffer,
-		rooms:            make(map[string]*room.Room),
+		nodeID:            cfg.NodeID,
+		reg:               cfg.Registry,
+		sessions:          cfg.Sessions,
+		store:             cfg.Store,
+		leases:            cfg.Leases,
+		snapshotInterval:  cfg.SnapshotInterval,
+		subscriberBuffer:  cfg.SubscriberBuffer,
+		disableQueryToken: cfg.DisableQueryToken,
+		rooms:             make(map[string]*room.Room),
 	}
 }
 
@@ -150,6 +164,9 @@ func (h *Hub) CreateRoom(ctx context.Context, req CreateRoomRequest) (*RoomRespo
 	maxPlayers := req.MaxPlayers
 	if maxPlayers <= 0 {
 		maxPlayers = g.Def().MaxPlayers
+	}
+	if err := checkPlayerCount(g.Def(), maxPlayers); err != nil {
+		return nil, err
 	}
 
 	// The config and seed are persisted with the room, so a room loaded later
@@ -202,6 +219,11 @@ func (h *Hub) StartRoom(ctx context.Context, token string) error {
 		return game.ErrUnauthorized
 	}
 
+	// Refresh roster from Postgres (if configured) so joins on other nodes are included.
+	if refreshed, err := h.sessions.RefreshRoomByID(rs.ID); err == nil {
+		rs = refreshed
+	}
+
 	g, err := h.reg.Get(rs.GameID)
 	if err != nil {
 		return ErrGameNotRegistered
@@ -249,9 +271,33 @@ func checkPlayerCount(def game.GameDef, n int) error {
 }
 
 func (h *Hub) JoinRoom(_ context.Context, req JoinRoomRequest) (*RoomResponse, error) {
-	rs, member, token, err := h.sessions.JoinRoom(req.RoomCode, req.Name, req.Role)
+	role := req.Role
+	if role == "" {
+		role = game.RolePlayer
+	}
+	if role != game.RolePlayer && role != game.RoleViewer {
+		return nil, session.ErrInvalidRole
+	}
+
+	rs, member, token, err := h.sessions.JoinRoom(req.RoomCode, req.Name, role)
 	if err != nil {
 		return nil, err
+	}
+
+	h.mu.RLock()
+	rm, exists := h.rooms[rs.ID]
+	h.mu.RUnlock()
+	if exists {
+		rm.Notify(game.Event{
+			Type:  "lobby_updated",
+			Actor: game.Actor{ID: member.ID, Seat: member.Seat, Role: member.Role},
+			Payload: map[string]any{
+				"memberId": member.ID,
+				"name":     member.Name,
+				"seat":     member.Seat,
+				"role":     member.Role,
+			},
+		})
 	}
 
 	return &RoomResponse{
@@ -259,6 +305,46 @@ func (h *Hub) JoinRoom(_ context.Context, req JoinRoomRequest) (*RoomResponse, e
 		Member: member,
 		Token:  token,
 	}, nil
+}
+
+func roomSummary(rs *session.RoomSession) *transport.RoomSummary {
+	snap := rs.Snapshot()
+	players := make([]transport.RoomPlayer, 0, len(snap.Seats))
+	seats := make([]int, 0, len(snap.Seats))
+	for s := range snap.Seats {
+		seats = append(seats, s)
+	}
+	sort.Ints(seats)
+	for _, s := range seats {
+		id := snap.Seats[s]
+		m, ok := snap.Members[id]
+		if !ok {
+			continue
+		}
+		players = append(players, transport.RoomPlayer{
+			ID:        m.ID,
+			Name:      m.Name,
+			Seat:      m.Seat,
+			Role:      m.Role,
+			IsHost:    m.ID == snap.HostMember,
+			Connected: m.Connected,
+		})
+	}
+	return &transport.RoomSummary{
+		ID:           snap.ID,
+		Code:         snap.Code,
+		GameID:       snap.GameID,
+		HostMemberID: snap.HostMember,
+		MaxPlayers:   snap.MaxPlayers,
+		Started:      snap.Started,
+		Players:      players,
+	}
+}
+
+func sendWithTimeout(ctx context.Context, conn *transport.WSConn, msg transport.ServerMessage) error {
+	wctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	return conn.Send(wctx, msg)
 }
 
 // GetRoom returns the room in memory. If it is not there, GetRoom takes the room
@@ -416,6 +502,62 @@ func (h *Hub) isClosing() bool {
 	return h.closing
 }
 
+func (h *Hub) hasRoom(roomID string) bool {
+	h.mu.RLock()
+	_, exists := h.rooms[roomID]
+	h.mu.RUnlock()
+	return exists
+}
+
+// StartReaper periodically evicts inactive room entries from the session cache
+// while keeping any room with a live actor in memory untouched.
+func (h *Hub) StartReaper(ctx context.Context, interval, maxIdle time.Duration) {
+	if interval <= 0 || maxIdle <= 0 {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if pruned := h.sessions.PruneInactiveRooms(maxIdle, h.hasRoom); pruned > 0 {
+					slog.Info("pruned inactive room sessions from cache", "count", pruned, "node", h.nodeID)
+				}
+			}
+		}
+	}()
+}
+
+type tokenBucket struct {
+	tokens float64
+	last   time.Time
+	rate   float64
+	burst  float64
+}
+
+func newTokenBucket(rate, burst float64) *tokenBucket {
+	return &tokenBucket{tokens: burst, last: time.Now(), rate: rate, burst: burst}
+}
+
+func (b *tokenBucket) allow(now time.Time) bool {
+	elapsed := now.Sub(b.last).Seconds()
+	b.last = now
+	if elapsed > 0 {
+		b.tokens += elapsed * b.rate
+		if b.tokens > b.burst {
+			b.tokens = b.burst
+		}
+	}
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
 // Shutdown drains the hub. It refuses new rooms and room loads, closes every room
 // (each saves a snapshot) and releases the leases. It returns ctx.Err() if the
 // context ends first. Leases of rooms still closing then expire on their own.
@@ -463,34 +605,42 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	// Initial handshake: either ?token=... or first message is join
-	token := r.URL.Query().Get("token")
+	// Initial handshake: first message is join (or deprecated ?token= when enabled).
 	var rs *session.RoomSession
 	var member *session.Member
 
-	if token != "" {
+	if token := r.URL.Query().Get("token"); token != "" {
+		if h.disableQueryToken {
+			_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("INVALID_MESSAGE", "Query token auth is disabled; send join message"))
+			return
+		}
 		rs, member, err = h.sessions.AuthenticateToken(token)
+		if err != nil || rs == nil || member == nil {
+			_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("AUTH_FAILED", "Invalid session token"))
+			return
+		}
 	}
 
 	if rs == nil || member == nil {
-		// Wait for join message
-		msg, err := conn.Receive(ctx)
+		// Wait for join message with a bounded handshake timeout.
+		hsCtx, hsCancel := context.WithTimeout(ctx, handshakeTimeout)
+		msg, err := conn.Receive(hsCtx)
+		hsCancel()
 		if err != nil {
-			_ = conn.Send(ctx, transport.ErrorMessage("BAD_HANDSHAKE", "Expected join message"))
+			_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("BAD_HANDSHAKE", "Expected join message"))
 			return
 		}
 		if msg.Type != transport.MsgJoin {
-			_ = conn.Send(ctx, transport.ErrorMessage("INVALID_MESSAGE", "First message must be join"))
+			_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("INVALID_MESSAGE", "First message must be join"))
 			return
 		}
-		if msg.Token != "" {
-			rs, member, err = h.sessions.AuthenticateToken(msg.Token)
-			if err != nil {
-				_ = conn.Send(ctx, transport.ErrorMessage("AUTH_FAILED", "Invalid session token"))
-				return
-			}
-		} else {
-			_ = conn.Send(ctx, transport.ErrorMessage("MISSING_TOKEN", "Session token required"))
+		if msg.Token == "" {
+			_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("MISSING_TOKEN", "Session token required"))
+			return
+		}
+		rs, member, err = h.sessions.AuthenticateToken(msg.Token)
+		if err != nil {
+			_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("AUTH_FAILED", "Invalid session token"))
 			return
 		}
 	}
@@ -504,11 +654,11 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if owned.OwnerNode != "" {
 				msg = "room is owned by node " + owned.OwnerNode
 			}
-			_ = conn.Send(ctx, transport.ErrorMessage("ROOM_OWNED_ELSEWHERE", msg))
+			_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("ROOM_OWNED_ELSEWHERE", msg))
 		case errors.Is(err, ErrShuttingDown):
-			_ = conn.Send(ctx, transport.ErrorMessage("SHUTTING_DOWN", "Server is shutting down; reconnect shortly"))
+			_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("SHUTTING_DOWN", "Server is shutting down; reconnect shortly"))
 		default:
-			_ = conn.Send(ctx, transport.ErrorMessage("ROOM_ERROR", "Failed to load room"))
+			_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("ROOM_ERROR", "Failed to load room"))
 		}
 		return
 	}
@@ -522,9 +672,13 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Subscribe before the welcome view, so no event is missed between them.
 	eventsCh, unsubscribe := rm.Subscribe(h.subscriberBuffer)
 
-	// Send initial welcome message with current view
-	curView, _ := rm.View(ctx, audience)
-	if err := conn.Send(ctx, transport.WelcomeMessage(member, curView, audience, 0)); err != nil {
+	h.sessions.SetMemberConnected(rs.ID, member.ID, true)
+	defer h.sessions.SetMemberConnected(rs.ID, member.ID, false)
+
+	// Send initial welcome message with current view and sequence number.
+	curView, curSeq, _ := rm.ViewWithSeq(ctx, audience)
+	welcome := transport.WelcomeMessage(member, curView, audience, curSeq).WithRoom(roomSummary(rs))
+	if err := sendWithTimeout(ctx, conn, welcome); err != nil {
 		unsubscribe()
 		return
 	}
@@ -532,11 +686,13 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// The pump owns the subscription from here and releases it on exit.
 	sendErrCh := make(chan error, 1)
 	go func() {
-		err := h.pumpEvents(ctx, conn, rm, audience, eventsCh, unsubscribe)
+		err := h.pumpEvents(ctx, conn, rs, rm, audience, eventsCh, unsubscribe)
 		// Cancelling ends the blocked Receive below, so the connection closes.
 		cancel()
 		sendErrCh <- err
 	}()
+
+	cmdLimiter := newTokenBucket(wsCmdRatePerSec, wsCmdBurst)
 
 	// Loop to receive commands from client
 	for {
@@ -554,9 +710,18 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 			switch msg.Type {
 			case transport.MsgPing:
-				_ = conn.Send(ctx, transport.ServerMessage{Type: transport.MsgPong, Timestamp: time.Now()})
+				_ = sendWithTimeout(ctx, conn, transport.ServerMessage{Type: transport.MsgPong, Timestamp: time.Now()})
 
 			case transport.MsgCommand:
+				if member.Role == game.RoleViewer {
+					_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("COMMAND_ERROR", game.ErrUnauthorized.Error()))
+					continue
+				}
+				if !cmdLimiter.allow(time.Now()) {
+					_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("RATE_LIMITED", "Too many commands; slow down"))
+					continue
+				}
+				h.sessions.TouchRoom(rs.ID)
 				actor := game.Actor{
 					ID:   member.ID,
 					Seat: member.Seat,
@@ -567,23 +732,22 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 					Payload: msg.Payload,
 				}
 				if err := rm.Dispatch(ctx, actor, cmd); err != nil {
-					_ = conn.Send(ctx, transport.ErrorMessage("COMMAND_ERROR", err.Error()))
+					_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("COMMAND_ERROR", err.Error()))
 				}
 
 			case transport.MsgResync:
-				v, _ := rm.View(ctx, audience)
-				_ = conn.Send(ctx, transport.ViewMessage(v, audience, 0))
+				v, seq, _ := rm.ViewWithSeq(ctx, audience)
+				_ = sendWithTimeout(ctx, conn, transport.ViewMessage(v, audience, seq).WithRoom(roomSummary(rs)))
 			}
 		}
 	}
 }
 
-// pumpEvents sends one client the room's events, each followed by a view. When
-// the room closes the client's subscription (it fell behind), the pump subscribes
-// again and sends a fresh view, so the client catches up from current state. When
-// the room itself has closed, the pump sends ROOM_CLOSED and returns. The client
-// reconnects to load the room again.
-func (h *Hub) pumpEvents(ctx context.Context, conn *transport.WSConn, rm *room.Room, aud game.Audience, ch <-chan event.StoredEvent, unsubscribe func()) error {
+// pumpEvents sends one client the room's events, coalescing bursts so at most
+// one fresh view is computed and sent per batch. When the room closes the
+// client's subscription (it fell behind), the pump subscribes again and sends a
+// fresh view. When the room itself has closed, it sends ROOM_CLOSED and returns.
+func (h *Hub) pumpEvents(ctx context.Context, conn *transport.WSConn, rs *session.RoomSession, rm *room.Room, aud game.Audience, ch <-chan event.StoredEvent, unsubscribe func()) error {
 	defer func() { unsubscribe() }()
 
 	var lastSeq int64
@@ -595,28 +759,57 @@ func (h *Hub) pumpEvents(ctx context.Context, conn *transport.WSConn, rm *room.R
 		case ev, ok := <-ch:
 			if !ok {
 				if roomClosed(rm) {
-					_ = conn.Send(ctx, transport.ErrorMessage("ROOM_CLOSED", "Room closed; reconnect to continue"))
+					_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("ROOM_CLOSED", "Room closed; reconnect to continue"))
 					return room.ErrRoomClosed
 				}
-				// The room closed this subscriber for falling behind. Subscribe
-				// again, then send the current view.
 				unsubscribe()
 				ch, unsubscribe = rm.Subscribe(h.subscriberBuffer)
-				v, _ := rm.View(ctx, aud)
-				if err := conn.Send(ctx, transport.ViewMessage(v, aud, lastSeq)); err != nil {
+				v, seq, _ := rm.ViewWithSeq(ctx, aud)
+				if seq > lastSeq {
+					lastSeq = seq
+				}
+				if err := sendWithTimeout(ctx, conn, transport.ViewMessage(v, aud, seq).WithRoom(roomSummary(rs))); err != nil {
 					return err
 				}
 				slog.Info("client resynced after slow subscriber close", "room", rm.ID(), "seq", lastSeq)
 				continue
 			}
 
-			lastSeq = ev.Seq
-			// Whenever state changes, send event and updated view
-			v, _ := rm.View(ctx, aud)
-			if err := conn.Send(ctx, transport.EventMessage(ev)); err != nil {
-				return err
+			batch := make([]event.StoredEvent, 1, maxDrainBatch)
+			batch[0] = ev
+		drain:
+			for len(batch) < maxDrainBatch {
+				select {
+				case next, ok := <-ch:
+					if !ok {
+						if roomClosed(rm) {
+							_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("ROOM_CLOSED", "Room closed; reconnect to continue"))
+							return room.ErrRoomClosed
+						}
+						unsubscribe()
+						ch, unsubscribe = rm.Subscribe(h.subscriberBuffer)
+						break drain
+					}
+					batch = append(batch, next)
+				default:
+					break drain
+				}
 			}
-			if err := conn.Send(ctx, transport.ViewMessage(v, aud, ev.Seq)); err != nil {
+
+			for _, item := range batch {
+				if item.Seq > lastSeq {
+					lastSeq = item.Seq
+				}
+				if err := sendWithTimeout(ctx, conn, transport.EventMessage(item)); err != nil {
+					return err
+				}
+			}
+
+			v, seq, _ := rm.ViewWithSeq(ctx, aud)
+			if seq > lastSeq {
+				lastSeq = seq
+			}
+			if err := sendWithTimeout(ctx, conn, transport.ViewMessage(v, aud, seq).WithRoom(roomSummary(rs))); err != nil {
 				return err
 			}
 		}

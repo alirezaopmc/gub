@@ -22,6 +22,7 @@ import (
 	"github.com/manovaspace/gub/server/core/room"
 	"github.com/manovaspace/gub/server/core/session"
 	"github.com/manovaspace/gub/server/core/store"
+	"github.com/manovaspace/gub/server/core/transport"
 	_ "github.com/manovaspace/gub/server/games/arena"
 	_ "github.com/manovaspace/gub/server/games/connectfour"
 	_ "github.com/manovaspace/gub/server/games/skullking"
@@ -64,16 +65,31 @@ func main() {
 		log.Printf("Running with in-memory store (DATABASE_URL not set)")
 	}
 
+	prod := isProdEnv()
+	allowedOrigins, err := resolveOrigins(corsOriginEnv, os.Getenv(corsOriginEnv), prod)
+	if err != nil {
+		log.Fatalf("invalid configuration: %v", err)
+	}
+	if _, err := resolveOrigins(transport.OriginEnv, os.Getenv(transport.OriginEnv), prod); err != nil {
+		log.Fatalf("invalid configuration: %v", err)
+	}
+
 	sessionMgr := session.NewManagerWithRepo(sessionRepo)
 	h := hub.New(hub.Config{
-		NodeID:   nodeID,
-		Registry: registry.Default,
-		Sessions: sessionMgr,
-		Store:    eventStore,
-		Leases:   leaseMgr,
+		NodeID:            nodeID,
+		Registry:          registry.Default,
+		Sessions:          sessionMgr,
+		Store:             eventStore,
+		Leases:            leaseMgr,
+		DisableQueryToken: prod,
 	})
+	h.StartReaper(ctx, 15*time.Minute, 6*time.Hour)
 
-	allowedOrigins := parseCORSOrigins(os.Getenv(corsOriginEnv))
+	trustedProxies := parseTrustedProxies(os.Getenv(trustedProxiesEnv))
+	createLimiter := newIPRateLimiter(10.0/60.0, 10, trustedProxies)
+	joinLimiter := newIPRateLimiter(30.0/60.0, 20, trustedProxies)
+	startLimiter := newIPRateLimiter(20.0/60.0, 10, trustedProxies)
+	getLimiter := newIPRateLimiter(60.0/60.0, 30, trustedProxies)
 
 	mux := http.NewServeMux()
 
@@ -106,7 +122,7 @@ func main() {
 	}))
 
 	// Create room
-	mux.HandleFunc("POST /api/rooms", withCORS(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/rooms", withCORS(createLimiter.wrap(func(w http.ResponseWriter, r *http.Request) {
 		var req hub.CreateRoomRequest
 		if status, err := decodeJSON(w, r, &req); err != nil {
 			http.Error(w, err.Error(), status)
@@ -123,10 +139,10 @@ func main() {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(snapshotResponse(resp))
-	}))
+	})))
 
 	// Start room (host only, token in Authorization: Bearer header)
-	mux.HandleFunc("POST /api/rooms/start", withCORS(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/rooms/start", withCORS(startLimiter.wrap(func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if token == "" {
 			http.Error(w, "missing token", http.StatusUnauthorized)
@@ -150,10 +166,10 @@ func main() {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-	}))
+	})))
 
 	// Join room
-	mux.HandleFunc("POST /api/rooms/join", withCORS(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/rooms/join", withCORS(joinLimiter.wrap(func(w http.ResponseWriter, r *http.Request) {
 		var req hub.JoinRoomRequest
 		if status, err := decodeJSON(w, r, &req); err != nil {
 			http.Error(w, err.Error(), status)
@@ -166,19 +182,19 @@ func main() {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(snapshotResponse(resp))
-	}))
+	})))
 
 	// Get room summary by code
-	mux.HandleFunc("GET /api/rooms/{code}", withCORS(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/rooms/{code}", withCORS(getLimiter.wrap(func(w http.ResponseWriter, r *http.Request) {
 		code := r.PathValue("code")
-		rs, err := sessionMgr.GetRoomByCode(code)
+		rs, err := sessionMgr.RefreshRoomByCode(code)
 		if err != nil {
 			http.Error(w, "Room not found", http.StatusNotFound)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(rs.Snapshot())
-	}))
+	})))
 
 	// WebSocket handler. The server's ReadTimeout sets a read deadline on the
 	// connection that would outlive the upgrade, so clear it before handing off.
