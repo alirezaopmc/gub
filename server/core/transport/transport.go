@@ -97,3 +97,8 @@ func (w *WSConn) Receive(ctx context.Context) (ClientMessage, error) {
 func (w *WSConn) Close() error {
 	return w.ws.Close(websocket.StatusNormalClosure, "closing connection")
 }
+
+// Raw returns the underlying websocket.Conn for transparent peer proxying.
+func (w *WSConn) Raw() *websocket.Conn {
+	return w.ws
+}

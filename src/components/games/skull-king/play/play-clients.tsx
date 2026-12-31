@@ -125,6 +125,9 @@ export function PlayingCard({
   );
 }
 
+const LEGACY_MATCH_FALLBACK =
+  process.env.NEXT_PUBLIC_LEGACY_MATCH_FALLBACK === "true";
+
 export function PlayHubClient() {
   const router = useRouter();
   const [hostName, setHostName] = React.useState("");
@@ -142,7 +145,6 @@ export function PlayHubClient() {
     setLoading(true);
     setError(null);
     try {
-      // First try Go backend
       try {
         const data = await createGameRoom(
           "skull-king",
@@ -155,8 +157,9 @@ export function PlayHubClient() {
         );
         router.push(`/games/skull-king/play/m/${data.room.code}`);
         return;
-      } catch {
-        // Fallback to Next.js API
+      } catch (err) {
+        if (!LEGACY_MATCH_FALLBACK) throw err;
+        // Opt-in local dev fallback to Next.js in-memory API.
         const res = await fetch("/api/games/skull-king/matches", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -194,7 +197,8 @@ export function PlayHubClient() {
         const data = await joinGameRoom(code, joinName || "Sailor", "player");
         router.push(`/games/skull-king/play/m/${data.room.code}`);
         return;
-      } catch {
+      } catch (err) {
+        if (!LEGACY_MATCH_FALLBACK) throw err;
         const res = await fetch(`/api/games/skull-king/matches/${code}`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },

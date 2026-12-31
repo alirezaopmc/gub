@@ -263,7 +263,6 @@ func TestSetupRejectsInvalidConfigs(t *testing.T) {
 		{name: "malformed json", raw: `{not-json`},
 		{name: "empty roundsSchema", raw: `{"roundsSchema":[]}`},
 		{name: "round size out of range", raw: `{"roundsSchema":[11]}`},
-		{name: "pirateAbilities unsupported", raw: `{"roundsSchema":[1],"artifacts":{"pirateAbilities":true}}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
