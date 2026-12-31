@@ -63,27 +63,29 @@ type PendingAbility struct {
 }
 
 type MatchState struct {
-	Config           MatchConfig          `json:"config"`
-	Seed             int64                `json:"seed"`
-	RNG              *Mulberry32          `json:"rng"`
-	Phase            string               `json:"phase"` // "bidding", "playing", "ability", "scoring", "game_over"
-	RoundIndex       int                  `json:"roundIndex"`
-	HandSize         int                  `json:"handSize"`
-	Hands            [][]Card             `json:"hands"`
-	Undealt          []Card               `json:"undealt"`
-	GhostHand        []Card               `json:"ghostHand,omitempty"` // 2p Graybeard
-	DealerIndex      int                  `json:"dealerIndex"`
-	TrickLeaderIndex int                  `json:"trickLeaderIndex"`
-	CurrentTrick     []PlayedCard         `json:"currentTrick"`
-	CompletedTricks  []TrickResult        `json:"completedTricks"`
-	Bids             []*int               `json:"bids"`
-	AmmoChoices      []AmmoChoice         `json:"ammoChoices,omitempty"`
-	TricksWon        []int                `json:"tricksWon"`
-	RoundEvents      [][]RoundEvent       `json:"roundEvents"`
-	PendingAbility   *PendingAbility      `json:"pendingAbility,omitempty"`
-	CumulativeScores []int                `json:"cumulativeScores"`
-	RoundScores      []int                `json:"roundScores,omitempty"`
-	RoundHistory     []RoundHistoryRecord `json:"roundHistory"`
+	Config              MatchConfig          `json:"config"`
+	Seed                int64                `json:"seed"`
+	RNG                 *Mulberry32          `json:"rng"`
+	Phase               string               `json:"phase"` // "bidding", "playing", "ability", "scoring", "game_over"
+	RoundIndex          int                  `json:"roundIndex"`
+	HandSize            int                  `json:"handSize"`
+	Hands               [][]Card             `json:"hands"`
+	Undealt             []Card               `json:"undealt"`
+	GhostHand           []Card               `json:"ghostHand,omitempty"` // 2p Graybeard
+	DealerIndex         int                  `json:"dealerIndex"`
+	TrickLeaderIndex    int                  `json:"trickLeaderIndex"`
+	CurrentTrick        []PlayedCard         `json:"currentTrick"`
+	CompletedTricks     []TrickResult        `json:"completedTricks"`
+	Bids                []*int               `json:"bids"`
+	HarryGiantBidDeltas []*int               `json:"harryGiantBidDeltas,omitempty"`
+	AmmoChoices         []AmmoChoice         `json:"ammoChoices,omitempty"`
+	TricksWon           []int                `json:"tricksWon"`
+	RoundEvents         [][]RoundEvent       `json:"roundEvents"`
+	PendingAbility      *PendingAbility      `json:"pendingAbility,omitempty"`
+	JuanitaPeekPlayer   *int                 `json:"juanitaPeekPlayer,omitempty"`
+	CumulativeScores    []int                `json:"cumulativeScores"`
+	RoundScores         []int                `json:"roundScores,omitempty"`
+	RoundHistory        []RoundHistoryRecord `json:"roundHistory"`
 }
 
 type RoundHistoryRecord struct {
@@ -119,9 +121,6 @@ func (s *SkullKingGame) Setup(rawConfig json.RawMessage, seed int64, playerSeats
 	}
 	if cfg.PlayerCount != pCount {
 		cfg.PlayerCount = pCount
-	}
-	if cfg.Artifacts.PirateAbilities {
-		return nil, errors.New("pirate abilities are not yet supported on the game server")
 	}
 	if len(cfg.RoundsSchema) == 0 {
 		return nil, errors.New("roundsSchema must not be empty")
@@ -183,10 +182,12 @@ func startNewRound(st *MatchState, roundIdx int) {
 	st.CurrentTrick = make([]PlayedCard, 0)
 	st.CompletedTricks = make([]TrickResult, 0)
 	st.Bids = make([]*int, pCount)
+	st.HarryGiantBidDeltas = make([]*int, pCount)
 	st.AmmoChoices = make([]AmmoChoice, pCount)
 	st.TricksWon = make([]int, pCount)
 	st.RoundEvents = make([][]RoundEvent, pCount)
 	st.PendingAbility = nil
+	st.JuanitaPeekPlayer = nil
 	st.RoundScores = nil
 }
 
@@ -249,6 +250,9 @@ func (s *SkullKingGame) Validate(state game.State, actor game.Actor, cmd game.Co
 			return game.ErrIllegalMove
 		}
 		return nil
+
+	case "resolve_ability":
+		return validateResolveAbility(st, actor, cmd)
 
 	case "confirm_round":
 		if st.Phase != "scoring" {
@@ -414,6 +418,16 @@ func (s *SkullKingGame) Apply(state game.State, actor game.Actor, cmd game.Comma
 				nextLeader = *result.Outcome.WouldBeWinnerIndex
 			}
 
+			// Check for pirate ability trigger before advancing to next trick or scoring.
+			trickIdx := len(st.CompletedTricks) - 1
+			isFinalTrick := len(st.CompletedTricks) >= st.HandSize
+			if result.Outcome.Type == "won" && result.Outcome.WinnerIndex != nil {
+				if pending := maybeCreatePendingAbility(st, *result.Outcome.WinnerIndex, trickIdx, isFinalTrick); pending != nil {
+					st.PendingAbility = pending
+					st.Phase = "ability"
+				}
+			}
+
 			// If Graybeard won, next trick is led by Graybeard (seat 2)
 			st.TrickLeaderIndex = nextLeader
 			st.CurrentTrick = make([]PlayedCard, 0)
@@ -427,51 +441,27 @@ func (s *SkullKingGame) Apply(state game.State, actor game.Actor, cmd game.Comma
 				},
 			})
 
+			if st.PendingAbility != nil {
+				evs = append(evs, game.Event{
+					Type:    "ability_pending",
+					Actor:   game.Actor{Role: game.RoleSystem},
+					Payload: st.PendingAbility,
+				})
+				return evs, nil
+			}
+
 			// If the ghost won, it leads the next trick and plays its top card at once.
 			evs = append(evs, autoPlayGhost(st)...)
 
 			// Check if round is over
-			if len(st.CompletedTricks) >= st.HandSize {
-				st.Phase = "scoring"
-				st.RoundScores = make([]int, st.Config.PlayerCount)
-				breakdowns := make([]RoundScoreBreakdown, st.Config.PlayerCount)
-				playersData := make([]PlayerRoundData, st.Config.PlayerCount)
-
-				for i := 0; i < st.Config.PlayerCount; i++ {
-					won := st.TricksWon[i]
-					playersData[i] = PlayerRoundData{
-						Bid:        st.Bids[i],
-						Won:        &won,
-						Events:     st.RoundEvents[i],
-						AmmoChoice: st.AmmoChoices[i],
-					}
-				}
-
-				for i := 0; i < st.Config.PlayerCount; i++ {
-					ctx := ScoreBreakdownContext{
-						HandSize:      st.HandSize,
-						PlayerIndex:   i,
-						Player:        playersData[i],
-						RoundPlayers:  playersData,
-						ScoringSystem: st.Config.ScoringSystem,
-					}
-					bd := ComputeRoundScoreBreakdown(ctx)
-					breakdowns[i] = bd
-					st.RoundScores[i] = bd.Total
-				}
-
-				evs = append(evs, game.Event{
-					Type:  "round_scoring",
-					Actor: game.Actor{Role: game.RoleSystem},
-					Payload: map[string]any{
-						"roundIndex":  st.RoundIndex,
-						"breakdowns":  breakdowns,
-						"roundScores": st.RoundScores,
-					},
-				})
+			if isFinalTrick {
+				evs = append(evs, enterScoringPhase(st))
 			}
 		}
 		return evs, nil
+
+	case "resolve_ability":
+		return applyResolveAbility(st, actor, cmd), nil
 
 	case "confirm_round":
 		for i := 0; i < st.Config.PlayerCount; i++ {
@@ -479,17 +469,7 @@ func (s *SkullKingGame) Apply(state game.State, actor game.Actor, cmd game.Comma
 		}
 
 		var breakdowns []RoundScoreBreakdown
-		// Reconstruct breakdowns for history
-		playersData := make([]PlayerRoundData, st.Config.PlayerCount)
-		for i := 0; i < st.Config.PlayerCount; i++ {
-			won := st.TricksWon[i]
-			playersData[i] = PlayerRoundData{
-				Bid:        st.Bids[i],
-				Won:        &won,
-				Events:     st.RoundEvents[i],
-				AmmoChoice: st.AmmoChoices[i],
-			}
-		}
+		playersData := buildRoundPlayersData(st)
 		for i := 0; i < st.Config.PlayerCount; i++ {
 			bd := ComputeRoundScoreBreakdown(ScoreBreakdownContext{
 				HandSize:      st.HandSize,
@@ -570,8 +550,59 @@ type SkullKingView struct {
 	TricksWon        []int                `json:"tricksWon"`
 	CumulativeScores []int                `json:"cumulativeScores"`
 	RoundScores      []int                `json:"roundScores,omitempty"`
+	PendingAbility   *PendingAbility      `json:"pendingAbility,omitempty"`
+	PeekCards        []Card               `json:"peekCards,omitempty"`
+	UndealtCount     int                  `json:"undealtCount"`
 	RoundHistory     []RoundHistoryRecord `json:"roundHistory"`
 	Winners          []int                `json:"winners,omitempty"`
+}
+
+func buildRoundPlayersData(st *MatchState) []PlayerRoundData {
+	playersData := make([]PlayerRoundData, st.Config.PlayerCount)
+	for i := 0; i < st.Config.PlayerCount; i++ {
+		won := st.TricksWon[i]
+		var harryDelta *int
+		if i < len(st.HarryGiantBidDeltas) {
+			harryDelta = st.HarryGiantBidDeltas[i]
+		}
+		playersData[i] = PlayerRoundData{
+			Bid:                st.Bids[i],
+			Won:                &won,
+			Events:             st.RoundEvents[i],
+			HarryGiantBidDelta: harryDelta,
+			AmmoChoice:         st.AmmoChoices[i],
+		}
+	}
+	return playersData
+}
+
+func enterScoringPhase(st *MatchState) game.Event {
+	st.Phase = "scoring"
+	st.RoundScores = make([]int, st.Config.PlayerCount)
+	breakdowns := make([]RoundScoreBreakdown, st.Config.PlayerCount)
+	playersData := buildRoundPlayersData(st)
+
+	for i := 0; i < st.Config.PlayerCount; i++ {
+		bd := ComputeRoundScoreBreakdown(ScoreBreakdownContext{
+			HandSize:      st.HandSize,
+			PlayerIndex:   i,
+			Player:        playersData[i],
+			RoundPlayers:  playersData,
+			ScoringSystem: st.Config.ScoringSystem,
+		})
+		breakdowns[i] = bd
+		st.RoundScores[i] = bd.Total
+	}
+
+	return game.Event{
+		Type:  "round_scoring",
+		Actor: game.Actor{Role: game.RoleSystem},
+		Payload: map[string]any{
+			"roundIndex":  st.RoundIndex,
+			"breakdowns":  breakdowns,
+			"roundScores": st.RoundScores,
+		},
+	}
 }
 
 func (s *SkullKingGame) View(state game.State, audience game.Audience) (any, error) {
@@ -636,6 +667,11 @@ func (s *SkullKingGame) View(state game.State, audience game.Audience) (any, err
 		}
 	}
 
+	var peekCards []Card
+	if st.JuanitaPeekPlayer != nil && audience.Seat == *st.JuanitaPeekPlayer && st.Phase != "game_over" {
+		peekCards = st.Undealt
+	}
+
 	return SkullKingView{
 		Phase:            st.Phase,
 		RoundIndex:       st.RoundIndex,
@@ -656,6 +692,9 @@ func (s *SkullKingGame) View(state game.State, audience game.Audience) (any, err
 		TricksWon:        st.TricksWon,
 		CumulativeScores: st.CumulativeScores,
 		RoundScores:      st.RoundScores,
+		PendingAbility:   st.PendingAbility,
+		PeekCards:        peekCards,
+		UndealtCount:     len(st.Undealt),
 		RoundHistory:     st.RoundHistory,
 		Winners:          winners,
 	}, nil

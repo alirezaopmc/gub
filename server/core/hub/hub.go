@@ -81,6 +81,8 @@ type Config struct {
 	SubscriberBuffer int
 	// DisableQueryToken rejects ?token= WebSocket auth so tokens stay out of proxy logs.
 	DisableQueryToken bool
+	// Peers resolves owner node IDs to internal HTTP URLs for transparent proxying.
+	Peers PeerRegistry
 }
 
 type Hub struct {
@@ -89,6 +91,7 @@ type Hub struct {
 	sessions          *session.Manager
 	store             event.Store
 	leases            lease.Manager
+	peers             PeerRegistry
 	snapshotInterval  int64
 	subscriberBuffer  int
 	disableQueryToken bool
@@ -125,6 +128,7 @@ func New(cfg Config) *Hub {
 		sessions:          cfg.Sessions,
 		store:             cfg.Store,
 		leases:            cfg.Leases,
+		peers:             cfg.Peers,
 		snapshotInterval:  cfg.SnapshotInterval,
 		subscriberBuffer:  cfg.SubscriberBuffer,
 		disableQueryToken: cfg.DisableQueryToken,
@@ -608,6 +612,7 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Initial handshake: first message is join (or deprecated ?token= when enabled).
 	var rs *session.RoomSession
 	var member *session.Member
+	var authToken string
 
 	if token := r.URL.Query().Get("token"); token != "" {
 		if h.disableQueryToken {
@@ -619,6 +624,7 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("AUTH_FAILED", "Invalid session token"))
 			return
 		}
+		authToken = token
 	}
 
 	if rs == nil || member == nil {
@@ -643,6 +649,7 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			_ = sendWithTimeout(ctx, conn, transport.ErrorMessage("AUTH_FAILED", "Invalid session token"))
 			return
 		}
+		authToken = msg.Token
 	}
 
 	rm, err := h.GetRoom(rs.ID)
@@ -650,6 +657,9 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		var owned *RoomOwnedElsewhereError
 		switch {
 		case errors.As(err, &owned):
+			if r.Header.Get(ProxiedHeader) != "1" && h.proxyWebSocket(ctx, conn.Raw(), owned.OwnerNode, authToken) {
+				return
+			}
 			msg := "room is owned by another node"
 			if owned.OwnerNode != "" {
 				msg = "room is owned by node " + owned.OwnerNode

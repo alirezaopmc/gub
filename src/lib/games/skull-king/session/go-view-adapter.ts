@@ -44,6 +44,14 @@ export type GoSkullKingView = {
   tricksWon: number[];
   cumulativeScores: number[];
   roundScores?: number[];
+  pendingAbility?: {
+    pirate: "rosie" | "bendt" | "rascal" | "juanita" | "harry";
+    winnerIndex: number;
+    trickIndex: number;
+    isFinalTrick: boolean;
+  } | null;
+  peekCards?: Array<{ id: string }>;
+  undealtCount?: number;
   roundHistory: Array<{
     roundIndex: number;
     handSize: number;
@@ -242,7 +250,7 @@ export function adaptGoViewToPublicMatchView(
             seatIndex: p.playerIndex,
             cardId: p.card.id,
           })),
-          pendingAbility: null,
+          pendingAbility: raw.pendingAbility ?? null,
           roundScores: raw.roundScores ?? null,
           results: buildScoringResults(raw),
         };

@@ -44,6 +44,7 @@ func main() {
 
 	var eventStore event.Store = event.NewMemStore()
 	var leaseMgr lease.Manager = lease.NewMemManager()
+	var peerReg hub.PeerRegistry = hub.NewMemPeerRegistry()
 	var sessionRepo session.Repository // nil keeps rooms in memory only
 
 	dbURL := os.Getenv("DATABASE_URL")
@@ -60,6 +61,7 @@ func main() {
 		eventStore = store.NewPostgresStore(pool)
 		sessionRepo = store.NewPostgresSessionRepo(pool)
 		leaseMgr = store.NewPostgresLeaseManager(pool)
+		peerReg = store.NewPostgresPeerRegistry(pool)
 		log.Printf("Connected to Postgres; migrations applied")
 	} else {
 		log.Printf("Running with in-memory store (DATABASE_URL not set)")
@@ -81,9 +83,13 @@ func main() {
 		Sessions:          sessionMgr,
 		Store:             eventStore,
 		Leases:            leaseMgr,
+		Peers:             peerReg,
 		DisableQueryToken: prod,
 	})
 	h.StartReaper(ctx, 15*time.Minute, 6*time.Hour)
+	if advertiseURL := strings.TrimSpace(os.Getenv("NODE_ADVERTISE_URL")); advertiseURL != "" {
+		h.StartPeerHeartbeat(ctx, advertiseURL, 15*time.Second)
+	}
 
 	trustedProxies := parseTrustedProxies(os.Getenv(trustedProxiesEnv))
 	createLimiter := newIPRateLimiter(10.0/60.0, 10, trustedProxies)
@@ -149,6 +155,10 @@ func main() {
 			return
 		}
 		if err := h.StartRoom(r.Context(), token); err != nil {
+			var owned *hub.RoomOwnedElsewhereError
+			if errors.As(err, &owned) && h.ProxyHTTP(w, r, owned.OwnerNode) {
+				return
+			}
 			status := sessionErrorStatus(err)
 			switch {
 			case errors.Is(err, session.ErrInvalidToken):
