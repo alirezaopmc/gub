@@ -3,37 +3,15 @@
 import * as React from "react";
 import { CardImage } from "@/components/games/skull-king/shared/card-image";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { joinGameRoom, loadGameSession } from "@/lib/games/common/game-client";
 import { useGameSocket } from "@/lib/games/common/use-game-socket";
-import { parseGoCardId } from "@/lib/games/skull-king/session/go-view-adapter";
+import {
+  type GoLobbyView,
+  type GoSkullKingView,
+  parseGoCardId,
+} from "@/lib/games/skull-king/session/go-view-adapter";
 
-type SkullKingViewData = {
-  phase: string;
-  roundIndex?: number;
-  handSize?: number;
-  mySeat?: number;
-  playerNames?: string[];
-  handCounts?: number[];
-  trickLeaderIndex?: number;
-  currentTrick?: {
-    card: { id: string; def: any };
-    playerIndex: number;
-    playOrder: number;
-    tigressMode?: string;
-  }[];
-  completedTricks?: any[];
-  bids?: (number | null)[];
-  bidsPlaced?: boolean[];
-  tricksWon?: number[];
-  cumulativeScores?: number[];
-  roundScores?: number[];
-  roundHistory?: {
-    roundIndex: number;
-    handSize: number;
-    scores: { main: number; bonus: number; total: number }[];
-  }[];
-};
+type ViewerRoomView = GoLobbyView | GoSkullKingView;
 
 export function TableDisplayViewer({ code }: { code: string }) {
   const [token, setToken] = React.useState<string | null>(null);
@@ -59,12 +37,12 @@ export function TableDisplayViewer({ code }: { code: string }) {
 
   // Request screen wake lock for TV/tablet display
   React.useEffect(() => {
-    let wakeLock: any = null;
+    let wakeLock: WakeLockSentinel | null = null;
 
     async function requestLock() {
       if ("wakeLock" in navigator) {
         try {
-          wakeLock = await (navigator as any).wakeLock.request("screen");
+          wakeLock = await navigator.wakeLock.request("screen");
           setWakeLockActive(true);
           wakeLock.addEventListener("release", () => {
             setWakeLockActive(false);
@@ -94,15 +72,17 @@ export function TableDisplayViewer({ code }: { code: string }) {
     };
   }, []);
 
-  const { status, view, room, error } = useGameSocket<SkullKingViewData>({
+  const { status, view, room, error } = useGameSocket<ViewerRoomView>({
     token,
     roomCode: code,
   });
 
+  const activeView = view && view.phase !== "lobby" ? view : null;
+
   const seatName = (seat: number): string => {
     const roomPlayer = room?.players.find((p) => p.seat === seat);
     if (roomPlayer?.name) return roomPlayer.name;
-    if (view?.playerNames?.[seat]) return view.playerNames[seat]!;
+    if (activeView?.playerNames?.[seat]) return activeView.playerNames[seat];
     return `Player ${seat + 1}`;
   };
 
@@ -124,11 +104,11 @@ export function TableDisplayViewer({ code }: { code: string }) {
     );
   }
 
-  const v = view;
+  const v = activeView;
   const handCounts = v?.handCounts ?? [];
   const cumulativeScores = v?.cumulativeScores ?? [];
   const completedTricks = v?.completedTricks ?? [];
-  const isLobby = !v || v.phase === "lobby";
+  const isLobby = !v;
 
   return (
     <div className="flex min-h-screen flex-col bg-slate-950 p-6 text-slate-100 sm:p-10">
@@ -259,9 +239,9 @@ export function TableDisplayViewer({ code }: { code: string }) {
                   Current Trick
                 </h3>
                 <div className="flex flex-wrap items-center justify-center gap-6">
-                  {v.currentTrick.map((p, i) => (
+                  {v.currentTrick.map((p) => (
                     <div
-                      key={`play-${p.playerIndex}-${i}`}
+                      key={`play-${p.playerIndex}-${p.playOrder}`}
                       className="flex flex-col items-center gap-2"
                     >
                       <span className="text-sm font-bold text-slate-300">

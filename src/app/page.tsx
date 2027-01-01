@@ -51,7 +51,7 @@ export default function Home() {
               Featured Titles
             </h2>
             <span className="text-xs text-muted-foreground">
-              1 title available
+              {games.length} {games.length === 1 ? "title" : "titles"} available
             </span>
           </div>
           <div className="grid gap-6 sm:grid-cols-2">

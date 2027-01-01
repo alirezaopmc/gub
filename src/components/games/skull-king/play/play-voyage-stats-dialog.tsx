@@ -5,7 +5,7 @@ import dialogBody from "@/components/games/skull-king/round-score/styles/stats-d
 import tableStyles from "@/components/games/skull-king/round-score/styles/stats-table.module.css";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
-import type { PublicMatchView } from "@/lib/games/skull-king/session/match-store";
+import type { PublicMatchView } from "@/lib/games/skull-king/session/view-types";
 import { cn } from "@/lib/utils";
 
 const idDesc = "play-voyage-stats-desc";
@@ -45,10 +45,10 @@ function buildStandings(view: PublicMatchView): StandingsRow[] {
       ? view.provisionalScores
       : view.cumulativeScores;
 
-  const rows = view.players.map((p, i) => ({
+  const rows = view.players.map((p) => ({
     seatIndex: p.seatIndex,
     name: p.displayName,
-    score: scores[i] ?? 0,
+    score: scores[p.seatIndex] ?? 0,
     place: 0,
   }));
 

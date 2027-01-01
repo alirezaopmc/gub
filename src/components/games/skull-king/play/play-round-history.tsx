@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import type {
   PublicMatchView,
   PublicRoundSummary,
-} from "@/lib/games/skull-king/session/match-store";
+} from "@/lib/games/skull-king/session/view-types";
 
 function playerName(view: PublicMatchView, seat: number): string {
   return (
