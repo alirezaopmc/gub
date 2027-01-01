@@ -33,14 +33,14 @@ export type RoomSummary = {
   players: RoomPlayer[];
 };
 
-export type ServerMessage<T = any> = {
+export type ServerMessage<T = unknown> = {
   type: "welcome" | "event" | "view" | "error" | "pong";
   error?: string;
   errorCode?: string;
   seq?: number;
   member?: MemberInfo;
   room?: RoomSummary;
-  event?: any;
+  event?: unknown;
   view?: T;
   timestamp: string;
 };
@@ -49,7 +49,7 @@ export type UseGameSocketOptions<T> = {
   token: string | null;
   roomCode?: string;
   url?: string;
-  onEvent?: (event: any) => void;
+  onEvent?: (event: unknown) => void;
   onError?: (err: string) => void;
   initialView?: T;
 };
@@ -78,7 +78,7 @@ export function getWsBaseUrl(): string {
   return `${protocol}//${host}:8080/ws`;
 }
 
-export function useGameSocket<T = any>({
+export function useGameSocket<T = unknown>({
   token,
   url,
   onEvent,
@@ -228,7 +228,7 @@ export function useGameSocket<T = any>({
     };
   }, [connect]);
 
-  const dispatch = React.useCallback((cmdType: string, payload?: any) => {
+  const dispatch = React.useCallback((cmdType: string, payload?: unknown) => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
       return false;
     }

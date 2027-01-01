@@ -9,7 +9,7 @@ import type {
   PublicMatchView,
   PublicPlayerRoundResult,
   PublicRoundSummary,
-} from "@/lib/games/skull-king/session/match-store";
+} from "@/lib/games/skull-king/session/view-types";
 
 export type GoLobbyView = {
   phase: "lobby";

@@ -5,7 +5,7 @@ import {
   PlayRoundResultsTable,
 } from "@/components/games/skull-king/play/play-round-results-table";
 import { Button } from "@/components/ui/button";
-import type { PublicMatchView } from "@/lib/games/skull-king/session/match-store";
+import type { PublicMatchView } from "@/lib/games/skull-king/session/view-types";
 
 function playerName(view: PublicMatchView, seat: number): string {
   return (

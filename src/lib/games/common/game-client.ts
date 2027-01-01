@@ -1,4 +1,4 @@
-import type { MemberInfo } from "./use-game-socket";
+import type { MemberInfo, RoomSummary } from "./use-game-socket";
 
 export type StoredSession = {
   token: string;
@@ -65,8 +65,8 @@ export async function createGameRoom(
   gameId: string,
   hostName: string,
   maxPlayers: number,
-  config?: any,
-): Promise<{ room: any; member: MemberInfo; token: string }> {
+  config?: Record<string, unknown>,
+): Promise<{ room: RoomSummary; member: MemberInfo; token: string }> {
   const url = `${getHttpBaseUrl()}/api/rooms`;
   const res = await fetch(url, {
     method: "POST",
@@ -97,7 +97,7 @@ export async function joinGameRoom(
   roomCode: string,
   name: string,
   role: "player" | "viewer" = "player",
-): Promise<{ room: any; member: MemberInfo; token: string }> {
+): Promise<{ room: RoomSummary; member: MemberInfo; token: string }> {
   const url = `${getHttpBaseUrl()}/api/rooms/join`;
   const res = await fetch(url, {
     method: "POST",

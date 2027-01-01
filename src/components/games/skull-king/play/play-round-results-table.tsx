@@ -8,7 +8,7 @@ import type {
   PublicMatchView,
   PublicPlayerRoundResult,
   PublicRoundSummary,
-} from "@/lib/games/skull-king/session/match-store";
+} from "@/lib/games/skull-king/session/view-types";
 
 function playerNames(view: PublicMatchView): string[] {
   return view.players.map((p) => p.displayName);
